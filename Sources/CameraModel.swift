@@ -66,7 +66,10 @@ final class CameraModel: NSObject, ObservableObject {
 
     private var activeFrameCount = 4
     private var currentBurstTotal = 4
-    private var pendingCaptures = 0
+    private var burstShutterRemaining = 0
+    private var burstSavedCount = 0
+    private var burstFinishScheduled = false
+    private var burstExposureFrozen = false
     private var capturedDNGs: [URL] = []
     private var burstDir: URL?
     private var isAppActive = true
@@ -172,6 +175,7 @@ final class CameraModel: NSObject, ObservableObject {
     private func setResponsiveCaptureEnabled(_ enabled: Bool) {
         if #available(iOS 17.0, *) {
             photoOutput.isResponsiveCaptureEnabled = enabled
+            photoOutput.isAutoDeferredPhotoDeliveryEnabled = false
         }
     }
 
@@ -247,7 +251,7 @@ final class CameraModel: NSObject, ObservableObject {
             }
             session.addOutput(photoOutput)
         }
-        photoOutput.maxPhotoQualityPrioritization = .balanced
+        photoOutput.maxPhotoQualityPrioritization = .speed
         setResponsiveCaptureEnabled(false)
         configureRawCaptureLimits()
         refreshExposureRange()
@@ -454,11 +458,12 @@ final class CameraModel: NSObject, ObservableObject {
             self.burstDir = dir
             self.capturedDNGs.removeAll()
             self.currentBurstTotal = self.activeFrameCount
-            self.pendingCaptures = self.currentBurstTotal
+            self.burstShutterRemaining = self.currentBurstTotal
+            self.burstSavedCount = 0
+            self.burstFinishScheduled = false
+            self.burstExposureFrozen = false
 
-            self.photoOutput.maxPhotoQualityPrioritization = .speed
-            self.setResponsiveCaptureEnabled(true)
-            self.lockForBurst()
+            self.prepareForBurst()
             guard self.captureNextRaw() else { return }
         }
     }
@@ -467,7 +472,10 @@ final class CameraModel: NSObject, ObservableObject {
         sessionQueue.async {
             let dir = self.burstDir
             self.burstDir = nil
-            self.pendingCaptures = 0
+            self.burstShutterRemaining = 0
+            self.burstSavedCount = 0
+            self.burstFinishScheduled = false
+            self.burstExposureFrozen = false
             self.capturedDNGs.removeAll()
             self.restoreCaptureQuality()
             self.removeBurstDir(dir)
@@ -497,17 +505,25 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
-    private func lockForBurst() {
+    private func prepareForBurst() {
         guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
         if d.isFocusModeSupported(.locked) { d.focusMode = .locked }
         if d.isWhiteBalanceModeSupported(.locked) { d.whiteBalanceMode = .locked }
-        if shutterIsAuto, d.isExposureModeSupported(.locked) { d.exposureMode = .locked }
+        d.unlockForConfiguration()
+    }
+
+    private func freezeExposureForBurstIfNeeded() {
+        guard !burstExposureFrozen else { return }
+        burstExposureFrozen = true
+        guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
+        if d.isExposureModeSupported(.custom) {
+            d.setExposureModeCustom(duration: d.exposureDuration, iso: d.iso, completionHandler: nil)
+        }
         d.unlockForConfiguration()
     }
 
     private func unlockAfterBurst() {
         sessionQueue.async {
-            self.restoreCaptureQuality()
             guard let d = self.device, (try? d.lockForConfiguration()) != nil else { return }
             if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
             if d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
@@ -540,8 +556,14 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     private func restoreCaptureQuality() {
-        photoOutput.maxPhotoQualityPrioritization = .balanced
-        setResponsiveCaptureEnabled(false)
+        // Quality/speed left at .speed for the whole session; nothing to restore after burst.
+    }
+
+    private func scheduleBurstFinishIfNeeded() {
+        guard !burstFinishScheduled, burstSavedCount >= currentBurstTotal else { return }
+        burstFinishScheduled = true
+        unlockAfterBurst()
+        processingQueue.async { self.processBurst() }
     }
 
     private func configureRawCaptureLimits() {
@@ -710,12 +732,25 @@ final class CameraModel: NSObject, ObservableObject {
 
 extension CameraModel: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput,
+                     didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
+        sessionQueue.async {
+            guard self.burstDir != nil, self.burstShutterRemaining > 0 else { return }
+            self.burstShutterRemaining -= 1
+            if self.burstShutterRemaining > 0 {
+                self.freezeExposureForBurstIfNeeded()
+                _ = self.captureNextRaw()
+            }
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput,
                      didFinishProcessingPhoto photo: AVCapturePhoto,
                      error: Error?) {
         if let error = error {
             abortBurst("Capture error: \(error.localizedDescription)")
             return
         }
+        guard burstDir != nil else { return }
 
         if photo.isRawPhoto, let dir = burstDir {
             autoreleasepool {
@@ -735,19 +770,13 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             }
         }
 
-        pendingCaptures -= 1
+        burstSavedCount += 1
         DispatchQueue.main.async {
-            let done = self.currentBurstTotal - self.pendingCaptures
-            self.progress = Float(done) / Float(self.currentBurstTotal) * 0.15
+            self.progress = Float(self.burstSavedCount) / Float(self.currentBurstTotal) * 0.15
         }
 
-        if pendingCaptures > 0 {
-            sessionQueue.async {
-                guard self.captureNextRaw() else { return }
-            }
-        } else {
-            unlockAfterBurst()
-            processingQueue.async { self.processBurst() }
+        sessionQueue.async {
+            self.scheduleBurstFinishIfNeeded()
         }
     }
 }
