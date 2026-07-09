@@ -13,7 +13,7 @@ namespace hhsr {
 // half-resolution in each axis. For grey_mode the input is returned as-is.
 Image compute_grey_decimate(const Image& raw, bool bayer_mode);
 
-// Low-pass + decimate grey for alignment (half-res; faster than full-res FFT-grey).
+// Full-res low-pass grey for alignment (paper FFT-grey approximation).
 Image compute_grey_align(const Image& raw, bool bayer_mode, int num_threads = 0);
 
 // Circular pad (right/bottom) so tile grids divide evenly (alignment.py).

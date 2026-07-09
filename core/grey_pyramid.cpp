@@ -27,19 +27,6 @@ static void binomial_blur_separable(Image& img, int num_threads) {
     });
 }
 
-static Image decimate_grey(const Image& grey) {
-    int gh = grey.h / 2, gw = grey.w / 2;
-    Image out(gh, gw, 1);
-    for (int y = 0; y < gh; ++y) {
-        for (int x = 0; x < gw; ++x) {
-            f32 s = grey.at(2 * y, 2 * x) + grey.at(2 * y, 2 * x + 1) +
-                    grey.at(2 * y +  1, 2 * x) + grey.at(2 * y + 1, 2 * x + 1);
-            out.at(y, x) = 0.25f * s;
-        }
-    }
-    return out;
-}
-
 } // namespace
 
 Image compute_grey_decimate(const Image& raw, bool bayer_mode) {
@@ -62,12 +49,11 @@ Image compute_grey_align(const Image& raw, bool bayer_mode, int num_threads) {
     for (int y = 0; y < raw.h; ++y)
         for (int x = 0; x < raw.w; ++x)
             grey.at(y, x) = raw.at(y, x);
-    // Two separable binomial passes approximate Python FFT-grey; decimate for
-    // half-res alignment (same tile count as the stable build, much faster than
-    // full-res per-row FFT + full-res block matching).
+    // Two separable binomial passes approximate Python FFT-grey low-pass at full
+    // resolution (paper §3.2: subpixel alignment on the grey pyramid).
     binomial_blur_separable(grey, num_threads);
     binomial_blur_separable(grey, num_threads);
-    return decimate_grey(grey);
+    return grey;
 }
 
 static Image downsample_by(const Image& src, int factor) {

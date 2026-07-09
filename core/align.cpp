@@ -101,17 +101,7 @@ static void ica_refine_level(const Image& ref, const Image& gradx, const Image& 
                         int x = ox + j;
                         if (x >= ref.w) break;
                         f32 lgx = gradx.at(y, x), lgy = grady.at(y, x);
-                        f32 frac_x = fx - std::floor(fx);
-                        f32 frac_y = fy - std::floor(fy);
-                        int flx = x + (int)std::floor(fx);
-                        int fly = y + (int)std::floor(fy);
-                        f32 m00 = moving.inside(fly, flx) ? moving.at(fly, flx) : 0.f;
-                        f32 m01 = moving.inside(fly, flx + 1) ? moving.at(fly, flx + 1) : 0.f;
-                        f32 m10 = moving.inside(fly + 1, flx) ? moving.at(fly + 1, flx) : 0.f;
-                        f32 m11 = moving.inside(fly + 1, flx + 1) ? moving.at(fly + 1, flx + 1) : 0.f;
-                        f32 top = m00 + (m01 - m00) * frac_x;
-                        f32 bot = m10 + (m11 - m10) * frac_x;
-                        f32 mov = top + (bot - top) * frac_y;
+                        f32 mov = sample_clamp(moving, (f32)y + fy, (f32)x + fx);
                         f32 gradt = mov - ref.at(y, x);
                         B0 += -lgx * gradt;
                         B1 += -lgy * gradt;
@@ -210,7 +200,7 @@ FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const 
             flow = upscale_flow_lvl(flow, ny, nx, ts, prev_ts, up_factor);
         }
 
-        align_level(ref_lvl, mov_lvl, aref.hessians[lvl], flow, list_id, l, cfg);
+        align_level(ref_lvl, mov_lvl, aref.hessians[lvl], flow, list_id, list_id, cfg);
     }
 
     return flow_to_raw_grid(flow, cfg.bayer_mode, aref.full_res_grey);

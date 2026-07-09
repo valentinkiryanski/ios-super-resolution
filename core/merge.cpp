@@ -58,9 +58,8 @@ static void accumulate(const Image& img, const FlowField* flow, const CovField& 
 
             f32 local_r = ref_rob;
             if (robustness) {
-                int up = cfg.bayer_mode ? 2 : 1;
-                int i_r = std::min((int)(lr_y / up), robustness->h - 1);
-                int j_r = std::min((int)(lr_x / up), robustness->w - 1);
+                int i_r = std::min((int)lr_y, robustness->h - 1);
+                int j_r = std::min((int)lr_x, robustness->w - 1);
                 local_r = robustness->at(i_r, j_r);
             }
 
