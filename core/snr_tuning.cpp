@@ -1,4 +1,5 @@
 #include "snr_tuning.h"
+#include "noise_curves.h"
 
 namespace hhsr {
 
@@ -9,6 +10,7 @@ static f32 lerpf(f32 x, f32 x0, f32 x1, f32 y0, f32 y1) {
 }
 
 void tune_config_snr(const Image& ref_raw, Config& cfg) {
+    build_noise_curves(cfg);
     if (!cfg.snr_auto_tune || ref_raw.data.empty()) return;
 
     f32 sum = 0.f;

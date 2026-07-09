@@ -192,11 +192,12 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
     const int nch = work.bayer_mode ? 3 : 1;
 
     report("Reference: grey + alignment prep", 0.05f);
-    Image ref_grey = compute_grey_decimate(ref, work.bayer_mode);
+    Image ref_grey = compute_grey_align(ref, work.bayer_mode, work.num_threads);
     RefStats ref_stats = init_robustness(ref, work);
     CovField ref_covs = estimate_kernels(ref, work);
     ref = Image();
     AlignmentRef align_ref = init_alignment(ref_grey, work);
+    align_ref.full_res_grey = work.bayer_mode;
 
     fs::path cache = fs::path(dng_path).parent_path() /
                      (fs::path(dng_path).stem().string() + "_cache");
@@ -213,7 +214,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
         Image comp = load_raw_frame(paths[k], work, false, ref_h, ref_w);
         if (comp.h <= 0) continue;
 
-        Image comp_grey = compute_grey_decimate(comp, work.bayer_mode);
+        Image comp_grey = compute_grey_align(comp, work.bayer_mode, work.num_threads);
         FlowField flow = align_frame(align_ref, comp_grey, work);
         Image rob = compute_robustness(comp, ref_stats, flow, tile_size, work);
         CovField covs = estimate_kernels(comp, work);

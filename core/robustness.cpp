@@ -131,12 +131,19 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
                 f32 cm = bilinear(cmeans, y + gfy, x + gfx, c);
                 f32 dp = std::fabs(rm - cm);
 
-                // Noise model: sigma^2 = alpha*I + beta (affine). This replaces
-                // the Monte-Carlo std/diff curves of the reference with a direct
-                // evaluation (documented approximation).
                 f32 brightness = clampf(rm, 0.f, 1.f);
-                f32 sigma_t_sq = std::max(cfg.alpha * brightness + cfg.beta, 1e-8f);
-                f32 d_t_sq = sigma_t_sq;
+                f32 sigma_t_sq, d_t_sq;
+                if (cfg.noise_curves_ready && cfg.noise_std_curve.size() > 1) {
+                    int id_noise = (int)std::lround(1000.f * brightness);
+                    id_noise = std::clamp(id_noise, 0, (int)cfg.noise_std_curve.size() - 1);
+                    f32 sigma_t = cfg.noise_std_curve[(size_t)id_noise];
+                    f32 d_t = cfg.noise_diff_curve[(size_t)id_noise];
+                    sigma_t_sq = sigma_t * sigma_t;
+                    d_t_sq = d_t * d_t;
+                } else {
+                    sigma_t_sq = std::max(cfg.alpha * brightness + cfg.beta, 1e-8f);
+                    d_t_sq = sigma_t_sq;
+                }
 
                 f32 sigma_p_sq = ref_stats.stds.at(std::min(y, ref_stats.stds.h - 1),
                                                    std::min(x, ref_stats.stds.w - 1), c);

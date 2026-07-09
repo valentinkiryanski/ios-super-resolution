@@ -1,7 +1,7 @@
 #include "stages.h"
+#include "fft_util.h"
 #include "parallel.h"
 #include <cmath>
-#include <complex>
 #include <vector>
 #include <algorithm>
 
@@ -9,68 +9,18 @@ namespace hhsr {
 
 namespace {
 
-using c64 = std::complex<f32>;
-
-static void fft1d(std::vector<c64>& a, bool inverse) {
-    const int n = (int)a.size();
-    if (n <= 1) return;
-
-    // Radix-2 Cooley-Tukey when possible; otherwise direct DFT.
-    if ((n & (n - 1)) == 0) {
-        for (int i = 1, j = 0; i < n; ++i) {
-            int bit = n >> 1;
-            for (; j & bit; bit >>= 1) j ^= bit;
-            j ^= bit;
-            if (i < j) std::swap(a[i], a[j]);
-        }
-        for (int len = 2; len <= n; len <<= 1) {
-            f32 ang = (inverse ? 1.f : -1.f) * (2.f * (f32)M_PI / len);
-            c64 wlen(std::cos(ang), std::sin(ang));
-            for (int i = 0; i < n; i += len) {
-                c64 w(1.f, 0.f);
-                for (int j = 0; j < len / 2; ++j) {
-                    c64 u = a[i + j];
-                    c64 v = a[i + j + len / 2] * w;
-                    a[i + j] = u + v;
-                    a[i + j + len / 2] = u - v;
-                    w *= wlen;
-                }
-            }
-        }
-        if (inverse) {
-            f32 inv = 1.f / (f32)n;
-            for (auto& v : a) v *= inv;
-        }
-        return;
-    }
-
-    std::vector<c64> out(n);
-    for (int k = 0; k < n; ++k) {
-        c64 sum(0.f, 0.f);
-        f32 ang_base = (inverse ? 1.f : -1.f) * (2.f * (f32)M_PI * k / n);
-        for (int t = 0; t < n; ++t)
-            sum += a[t] * c64(std::cos(ang_base * t), std::sin(ang_base * t));
-        out[k] = sum;
-    }
-    if (inverse) {
-        f32 inv = 1.f / (f32)n;
-        for (int k = 0; k < n; ++k) out[k] *= inv;
-    }
-    a.swap(out);
-}
-
 static void fft2d(std::vector<c64>& data, int h, int w, bool inverse) {
-    std::vector<c64> row(w);
+    std::vector<c64> row((size_t)w);
     for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) row[x] = data[(size_t)y * w + x];
+        for (int x = 0; x < w; ++x) row[(size_t)x] = data[(size_t)y * w + x];
         fft1d(row, inverse);
-        for (int x = 0; x < w; ++x) data[(size_t)y * w + x] = row[x];
+        for (int x = 0; x < w; ++x) data[(size_t)y * w + x] = row[(size_t)x];
     }
-    row.assign(h, c64(0.f, 0.f));
+    row.assign((size_t)h, c64(0.f, 0.f));
     for (int x = 0; x < w; ++x) {
-        for (int y = 0; y < h; ++y) row[y] = data[(size_t)y * w + x];
+        for (int y = 0; y < h; ++y) row[(size_t)y] = data[(size_t)y * w + x];
         fft1d(row, inverse);
-        for (int y = 0; y < h; ++y) data[(size_t)y * w + x] = row[y];
+        for (int y = 0; y < h; ++y) data[(size_t)y * w + x] = row[(size_t)y];
     }
 }
 
@@ -113,7 +63,6 @@ void block_match_l2_fft(const Image& ref_lvl, const Image& moving_lvl,
             f32 gx = flow.dx(ty, tx), gy = flow.dy(ty, tx);
             int igx = (int)std::lround(gx), igy = (int)std::lround(gy);
 
-            // Reference tile + zero padding (matches torch pad on unfolded tiles).
             std::vector<f32> ref_patch((size_t)search_size * search_size, 0.f);
             int ref_y0 = ty * p, ref_x0 = tx * p;
             for (int y = 0; y < search_size; ++y) {
@@ -129,7 +78,6 @@ void block_match_l2_fft(const Image& ref_lvl, const Image& moving_lvl,
                 ref_fft[i] = c64(ref_patch[i], 0.f);
             fft2d(ref_fft, search_size, search_size, false);
 
-            // Moving search window centred on the current flow guess.
             std::vector<f32> mov_patch((size_t)search_size * search_size, 0.f);
             int top = ty * p + igy - r, left = tx * p + igx - r;
             for (int y = 0; y < search_size; ++y) {

@@ -103,6 +103,10 @@ struct Config {
     // Noise model: sigma^2 = alpha * I + beta   (already scaled for ISO).
     float alpha = 1.80710882e-4f;
     float beta  = 3.1937599182e-6f;
+    // Monte-Carlo std/diff curves (fast_monte_carlo.py), indexed by round(1000*brightness).
+    std::vector<f32> noise_std_curve;
+    std::vector<f32> noise_diff_curve;
+    bool noise_curves_ready = false;
 
     // Alignment (coarse-to-fine handled internally).
     std::vector<int> bm_factors      = {1, 2, 4, 4};

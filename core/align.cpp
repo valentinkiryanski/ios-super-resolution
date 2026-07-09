@@ -128,9 +128,9 @@ static void ica_refine_level(const Image& ref, const Image& gradx, const Image& 
     });
 }
 
-// Bayer: convert grey-space flow/tiles to raw-space for merge.py indexing.
-static FlowField flow_to_raw_grid(const FlowField& grey_flow, bool bayer_mode) {
-    if (!bayer_mode) return grey_flow;
+// Bayer half-res grey: upsample flow/tiles to raw grid. Full-res FFT-grey is already raw.
+static FlowField flow_to_raw_grid(const FlowField& grey_flow, bool bayer_mode, bool full_res_grey) {
+    if (!bayer_mode || full_res_grey) return grey_flow;
     FlowField out(grey_flow.ny * 2, grey_flow.nx * 2);
     for (int ty = 0; ty < out.ny; ++ty) {
         for (int tx = 0; tx < out.nx; ++tx) {
@@ -184,7 +184,11 @@ AlignmentRef init_alignment(const Image& ref_grey, const Config& cfg) {
 }
 
 FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const Config& cfg) {
-    Pyramid mov_pyr = build_pyramid(moving_grey, cfg.bm_factors);
+    Image moving = pad_grey_circular(moving_grey, aref.finest_tile_size);
+    const Image& ref0 = aref.pyramid.levels[0];
+    if (moving.h != ref0.h || moving.w != ref0.w)
+        pad_grey_to_size(moving, ref0.h, ref0.w, moving);
+    Pyramid mov_pyr = build_pyramid(moving, cfg.bm_factors);
     int nlev = (int)aref.pyramid.levels.size();
     FlowField flow;
 
@@ -209,7 +213,7 @@ FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const 
         align_level(ref_lvl, mov_lvl, aref.hessians[lvl], flow, list_id, l, cfg);
     }
 
-    return flow_to_raw_grid(flow, cfg.bayer_mode);
+    return flow_to_raw_grid(flow, cfg.bayer_mode, aref.full_res_grey);
 }
 
 // Legacy wrapper used by in-memory pipeline.cpp.

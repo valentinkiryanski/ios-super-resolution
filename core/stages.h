@@ -13,8 +13,14 @@ namespace hhsr {
 // half-resolution in each axis. For grey_mode the input is returned as-is.
 Image compute_grey_decimate(const Image& raw, bool bayer_mode);
 
+// Full-res FFT-grey equivalent for alignment (kernels still use decimate).
+Image compute_grey_align(const Image& raw, bool bayer_mode, int num_threads = 0);
+
 // Circular pad (right/bottom) so tile grids divide evenly (alignment.py).
 Image pad_grey_circular(const Image& grey, int tile_size);
+
+// Pad grey to an exact size with circular wrap (moving frame vs ref pyramid).
+void pad_grey_to_size(const Image& grey, int target_h, int target_w, Image& out);
 
 // Coarse-to-fine Gaussian pyramid. levels[0] is the finest (== input).
 struct Pyramid { std::vector<Image> levels; std::vector<int> abs_factors; };
@@ -40,6 +46,7 @@ struct AlignmentRef {
     Pyramid pyramid;
     std::vector<TileHessian> hessians; // index matches pyramid.levels (0 = finest)
     int finest_tile_size = 16;
+    bool full_res_grey = false; // true when align grey is full raw resolution (FFT-grey path)
 };
 
 AlignmentRef init_alignment(const Image& ref_grey, const Config& cfg);
