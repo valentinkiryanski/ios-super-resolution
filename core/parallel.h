@@ -23,10 +23,16 @@ inline int resolve_threads(int requested) {
 inline void parallel_rows(int rows, int num_threads, const std::function<void(int)>& body) {
     if (rows <= 0) return;
 #ifdef __APPLE__
-    (void)num_threads;
-    dispatch_apply((size_t)rows,
+    const int nt = resolve_threads(num_threads);
+    const int chunk = std::max(1, (rows + nt * 4 - 1) / (nt * 4));
+    const int nblocks = (rows + chunk - 1) / chunk;
+    dispatch_apply((size_t)nblocks,
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-                   ^(size_t y) { body((int)y); });
+                   ^(size_t bi) {
+        int y0 = (int)bi * chunk;
+        int y1 = std::min(y0 + chunk, rows);
+        for (int y = y0; y < y1; ++y) body(y);
+    });
 #else
     int nt = resolve_threads(num_threads);
     if (nt <= 1 || rows <= 1) {

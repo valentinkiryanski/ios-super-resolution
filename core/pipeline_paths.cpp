@@ -193,12 +193,10 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
 
     report("Reference: grey + pyramid", 0.05f);
     Image ref_grey = compute_grey_decimate(ref, work.bayer_mode);
-    Pyramid ref_pyr = build_pyramid(ref_grey, work.bm_factors);
     RefStats ref_stats = init_robustness(ref, work);
     CovField ref_covs = estimate_kernels(ref, work);
-
-    // Reference Bayer not needed during comparison analysis — reload for merge pass.
     ref = Image();
+    Pyramid ref_pyr = build_pyramid(ref_grey, work.bm_factors);
 
     fs::path cache = fs::path(dng_path).parent_path() /
                      (fs::path(dng_path).stem().string() + "_cache");
@@ -257,7 +255,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
 
     std::vector<CachedCompFrame> cached;
     std::vector<CachedCompMeta> cached_meta;
-    const bool stream_comp_raw = (n - 1) > 4; // 6+ frames: stream; ≤5 uses fast preload
+    const bool stream_comp_raw = (n - 1) > 2; // 4+ frames: stream raw from disk (lower RAM)
 
     if (stream_comp_raw) {
         cached_meta.reserve(n - 1);
@@ -303,8 +301,8 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
     const int pw = std::max(1, (int)(Ws * pscale));
     Image preview(ph, pw, 3);
 
-    // ~64 MB band budget — fewer merge passes, still safe on device.
-    const size_t band_budget = 64u * 1024u * 1024u;
+    // ~96 MB band budget — fewer merge passes, same per-band merge math.
+    const size_t band_budget = 96u * 1024u * 1024u;
     const size_t bytes_per_row = (size_t)Ws * nch * 4 * 2;
     int band_rows = (int)std::max<size_t>(4, band_budget / std::max<size_t>(1, bytes_per_row));
     band_rows = std::min(band_rows, Hs);

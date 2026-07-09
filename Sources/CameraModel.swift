@@ -693,6 +693,7 @@ final class CameraModel: NSObject, ObservableObject {
         let outURL = (burstDir ?? FileManager.default.temporaryDirectory)
             .appendingPathComponent("handheld_sr_x2.dng")
 
+        setPreviewSuspended(true)
         DispatchQueue.main.async {
             self.isCapturing = false
             self.isProcessing = true
@@ -702,15 +703,18 @@ final class CameraModel: NSObject, ObservableObject {
 
         var preview: UIImage?
         let cropFactor = Int32(lensZoomMode.cropFactor)
+        var lastReportedProgress: Float = 0.15
         let ok = SRBridge.processDNGs(
             paths,
             toPath: outURL.path,
             scale: 2.0,
             cropFactor: cropFactor,
-            progress: { [weak self] stage, frac in
+            progress: { [weak self] _, frac in
+                let p = 0.15 + frac * 0.85
+                guard abs(p - lastReportedProgress) >= 0.02 || frac >= 1 else { return }
+                lastReportedProgress = p
                 DispatchQueue.main.async {
-                    self?.progress = 0.15 + frac * 0.85
-                    self?.statusText = stage
+                    self?.progress = p
                 }
             },
             previewImage: &preview
@@ -759,6 +763,7 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     private func finish(success: Bool, message: String) {
+        setPreviewSuspended(false)
         DispatchQueue.main.async {
             self.isBusy = false
             self.isCapturing = false

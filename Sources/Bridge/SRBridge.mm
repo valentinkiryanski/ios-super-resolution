@@ -1,6 +1,7 @@
 #import "SRBridge.h"
 #import <UIKit/UIKit.h>
 
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -64,9 +65,15 @@ static UIImage* UIImageFromPreview(const Image& preview) {
 
     ProgressFn cb = nullptr;
     if (progress) {
-        cb = [progress](const std::string &stage, float f) {
+        std::string last_stage;
+        float last_frac = -1.f;
+        cb = [progress, last_stage, last_frac](const std::string &stage, float f) mutable {
             @autoreleasepool {
-                progress([NSString stringWithUTF8String:stage.c_str()], f);
+                if (last_stage != stage || std::fabs(f - last_frac) >= 0.02f || f >= 1.f) {
+                    last_stage = stage;
+                    last_frac = f;
+                    progress([NSString stringWithUTF8String:stage.c_str()], f);
+                }
             }
         };
     }
