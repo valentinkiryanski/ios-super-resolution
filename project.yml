@@ -61,6 +61,8 @@ targets:
         excludes:
           - "**/*_ph.cpp"
         optional: true
+    dependencies:
+      - sdk: Accelerate.framework
     info:
       path: Sources/Info.plist
       properties:
