@@ -1,4 +1,5 @@
 #include "stages.h"
+#include "parallel.h"
 #include <cmath>
 #include <complex>
 #include <vector>
