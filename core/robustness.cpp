@@ -90,9 +90,9 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
     local_stats_3x3(guide, cmeans, cvars);
     int nc = guide.c;
 
-    // Flow tile size expressed in grey pixels (alignment runs on grey).
-    int gts = std::max(1, tile_size);
+    // Flow is stored on the raw coarse tile grid (see align_frame).
     int tny = flow.ny, tnx = flow.nx;
+    int up = cfg.bayer_mode ? 2 : 1;
 
     // Flow-irregularity map S over the tile grid (Alg. 6 penalty).
     std::vector<f32> S((size_t)tny * tnx, cfg.r_s2);
@@ -116,16 +116,19 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
     // R at grey resolution.
     Image R(gh, gw, 1);
     parallel_rows(gh, cfg.num_threads, [&](int y) {
-        int ty = std::min(y / gts, tny - 1);
+        int raw_y = y * up;
+        int ty = std::min(raw_y / std::max(1, tile_size), tny - 1);
         for (int x = 0; x < gw; ++x) {
-            int tx = std::min(x / gts, tnx - 1);
+            int raw_x = x * up;
+            int tx = std::min(raw_x / std::max(1, tile_size), tnx - 1);
             f32 fx = flow.dx(ty, tx), fy = flow.dy(ty, tx);
+            f32 gfy = fy / (f32)up, gfx = fx / (f32)up;
 
             f32 d_sq = 0.f, sigma_sq = 0.f;
             for (int c = 0; c < nc; ++c) {
                 f32 rm = ref_stats.means.at(std::min(y, ref_stats.means.h - 1),
                                             std::min(x, ref_stats.means.w - 1), c);
-                f32 cm = bilinear(cmeans, y + fy, x + fx, c);
+                f32 cm = bilinear(cmeans, y + gfy, x + gfx, c);
                 f32 dp = std::fabs(rm - cm);
 
                 // Noise model: sigma^2 = alpha*I + beta (affine). This replaces

@@ -40,9 +40,6 @@ static void accumulate(const Image& img, const FlowField* flow, const CovField& 
     int nch = cfg.bayer_mode ? 3 : 1;
     bool iso = (cfg.kernel == KernelShape::Iso);
     f32 scale = cfg.scale;
-    // Alignment runs on grey images (half raw resolution for bayer). Flow tiles
-    // and flow displacements are in grey-pixel units, so convert to/from raw.
-    int up = cfg.bayer_mode ? 2 : 1;
 
     parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
         int hr_i = y0 + local_i;
@@ -52,17 +49,16 @@ static void accumulate(const Image& img, const FlowField* flow, const CovField& 
 
             f32 flowx = 0.f, flowy = 0.f;
             if (flow) {
-                // Index the flow tile in grey coordinates.
-                int px = std::min((int)((lr_x / up) / tile_size), flow->nx - 1);
-                int py = std::min((int)((lr_y / up) / tile_size), flow->ny - 1);
-                // Grey-pixel displacement -> raw-pixel displacement.
-                flowx = flow->dx(py, px) * up;
-                flowy = flow->dy(py, px) * up;
+                // merge.py: px = int(lr_x // tile_size) on raw coarse coords.
+                int px = std::min((int)(lr_x / tile_size), flow->nx - 1);
+                int py = std::min((int)(lr_y / tile_size), flow->ny - 1);
+                flowx = flow->dx(py, px);
+                flowy = flow->dy(py, px);
             }
 
             f32 local_r = ref_rob;
             if (robustness) {
-                // Robustness is stored at grey resolution (raw / up).
+                int up = cfg.bayer_mode ? 2 : 1;
                 int i_r = std::min((int)(lr_y / up), robustness->h - 1);
                 int j_r = std::min((int)(lr_x / up), robustness->w - 1);
                 local_r = robustness->at(i_r, j_r);

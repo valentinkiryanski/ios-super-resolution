@@ -40,6 +40,7 @@ targets:
       - path: core
         includes:
           - "grey_pyramid.cpp"
+          - "fft.cpp"
           - "align.cpp"
           - "robustness.cpp"
           - "kernels.cpp"

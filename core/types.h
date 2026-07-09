@@ -51,6 +51,27 @@ struct FlowField {
     inline f32 dy(int ty, int tx) const { return flow[((size_t)ty * nx + tx) * 2 + 1]; }
 };
 
+// Per-tile symmetric 2x2 Hessian accumulated from Sobel gradients.
+struct TileHessian {
+    int ny = 0;
+    int nx = 0;
+    std::vector<f32> a00, a01, a11;
+
+    TileHessian() = default;
+    TileHessian(int ny_, int nx_)
+        : ny(ny_), nx(nx_),
+          a00((size_t)ny_ * nx_, 0.f),
+          a01((size_t)ny_ * nx_, 0.f),
+          a11((size_t)ny_ * nx_, 0.f) {}
+
+    inline f32& v00(int ty, int tx) { return a00[(size_t)ty * nx + tx]; }
+    inline f32& v01(int ty, int tx) { return a01[(size_t)ty * nx + tx]; }
+    inline f32& v11(int ty, int tx) { return a11[(size_t)ty * nx + tx]; }
+    inline f32 v00(int ty, int tx) const { return a00[(size_t)ty * nx + tx]; }
+    inline f32 v01(int ty, int tx) const { return a01[(size_t)ty * nx + tx]; }
+    inline f32 v11(int ty, int tx) const { return a11[(size_t)ty * nx + tx]; }
+};
+
 // Per-grey-pixel 2x2 covariance field (steerable kernels): [h, w, 4] = xx,xy,yx,yy.
 struct CovField {
     int h = 0;
@@ -87,6 +108,8 @@ struct Config {
     std::vector<int> bm_factors      = {1, 2, 4, 4};
     std::vector<int> bm_tile_sizes   = {16, 16, 16, 8};
     std::vector<int> bm_search_radii = {1, 4, 4, 4};
+    // Indexed coarse-to-fine (matches alignment.py zip order).
+    std::vector<std::string> bm_metrics = {"L1", "L2", "L2", "L2"};
     int  ica_n_iter = 3;
 
     // Robustness.

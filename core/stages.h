@@ -13,6 +13,9 @@ namespace hhsr {
 // half-resolution in each axis. For grey_mode the input is returned as-is.
 Image compute_grey_decimate(const Image& raw, bool bayer_mode);
 
+// Circular pad (right/bottom) so tile grids divide evenly (alignment.py).
+Image pad_grey_circular(const Image& grey, int tile_size);
+
 // Coarse-to-fine Gaussian pyramid. levels[0] is the finest (== input).
 struct Pyramid { std::vector<Image> levels; std::vector<int> abs_factors; };
 Pyramid build_pyramid(const Image& grey, const std::vector<int>& factors);
@@ -20,12 +23,36 @@ Pyramid build_pyramid(const Image& grey, const std::vector<int>& factors);
 // Central-difference gradients of a grey image -> [h-? , w-?, 2] packed image.
 Image compute_gradients(const Image& grey);
 
+// Sobel gradients with same-size output (ICA.py init_ica).
+void compute_gradients_sobel_same(const Image& grey, Image& gradx, Image& grady);
+
+// Per-tile Hessian from Sobel gradients.
+TileHessian compute_tile_hessian(const Image& gradx, const Image& grady, int tile_size,
+                                 int num_threads);
+
 // Separable Gaussian blur (used for robustness guide + optional smoothing).
 Image gaussian_blur(const Image& src, float sigma);
 
 // ---- align.cpp ----------------------------------------------------------
-// Full Alg. 2 registration: multi-scale block matching + ICA refinement.
-// Returns per-tile flow at the finest tile grid (tile_size = tile_sizes[0]).
+// Reference-side alignment prep (Alg. 2 init). Stores pyramid + per-level
+// Hessians only — no precomputed tile FFTs (computed on demand to save RAM).
+struct AlignmentRef {
+    Pyramid pyramid;
+    std::vector<TileHessian> hessians; // index matches pyramid.levels (0 = finest)
+    int finest_tile_size = 16;
+};
+
+AlignmentRef init_alignment(const Image& ref_grey, const Config& cfg);
+
+// Full Alg. 2 registration for one comparison frame.
+FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const Config& cfg);
+
+// FFT L2 block matching for one pyramid level (block_matching.py).
+void block_match_l2_fft(const Image& ref_lvl, const Image& moving_lvl,
+                        FlowField& flow, int tile_size, int search_radius,
+                        int num_threads);
+
+// Legacy whole-pyramid entry (in-memory pipeline).
 FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
                 const Image& moving_grey, const Config& cfg,
                 int tile_size);

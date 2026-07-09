@@ -4,8 +4,9 @@
 
 namespace hhsr {
 
-// Bilinear sample with clamp-to-edge.
-static inline f32 sample(const Image& img, f32 y, f32 x) {
+namespace {
+
+static inline f32 sample_clamp(const Image& img, f32 y, f32 x) {
     y = clampf(y, 0.f, (f32)(img.h - 1));
     x = clampf(x, 0.f, (f32)(img.w - 1));
     int y0 = (int)std::floor(y), x0 = (int)std::floor(x);
@@ -16,27 +17,44 @@ static inline f32 sample(const Image& img, f32 y, f32 x) {
     return top * (1 - fy) + bot * fy;
 }
 
-// Block matching at one pyramid level. `init` provides a per-tile flow guess
-// (already scaled to this level's pixels). Returns refined per-tile flow.
-static FlowField block_match_level(const Image& ref, const Image& moving,
-                                   int tile_size, int search_radius,
-                                   const FlowField& init, bool use_l1,
-                                   int num_threads) {
-    int ny = std::max(1, ref.h / tile_size);
-    int nx = std::max(1, ref.w / tile_size);
-    FlowField flow(ny, nx);
+// Python upscale_lvl: nearest interpolate tile grid, scale flow by upsampling_factor.
+static FlowField upscale_flow_lvl(const FlowField& in, int out_ny, int out_nx,
+                                  int new_tile_size, int prev_tile_size,
+                                  int upsampling_factor) {
+    int repeat = std::max(1, upsampling_factor / std::max(1, new_tile_size / prev_tile_size));
+    FlowField out(out_ny, out_nx);
+    for (int ty = 0; ty < out_ny; ++ty) {
+        for (int tx = 0; tx < out_nx; ++tx) {
+            int sy = in.ny > 0 ? std::min(ty / repeat, in.ny - 1) : 0;
+            int sx = in.nx > 0 ? std::min(tx / repeat, in.nx - 1) : 0;
+            out.dx(ty, tx) = in.dx(sy, sx) * (f32)upsampling_factor;
+            out.dy(ty, tx) = in.dy(sy, sx) * (f32)upsampling_factor;
+        }
+    }
+    return out;
+}
 
+static int tile_grid(const Image& img, int tile_size, int& ny, int& nx) {
+    ny = img.h / tile_size;
+    nx = img.w / tile_size;
+    return ny * nx;
+}
+
+// Spatial L1 block matching (block_matching.py cuda_L1_local_search*).
+static void block_match_l1(const Image& ref, const Image& moving,
+                           FlowField& flow, int tile_size, int search_radius,
+                           int num_threads) {
+    const int ny = flow.ny, nx = flow.nx;
     parallel_rows(ny, num_threads, [&](int ty) {
         for (int tx = 0; tx < nx; ++tx) {
-            f32 gx = init.nx > 0 ? init.dx(std::min(ty, init.ny - 1), std::min(tx, init.nx - 1)) : 0.f;
-            f32 gy = init.nx > 0 ? init.dy(std::min(ty, init.ny - 1), std::min(tx, init.nx - 1)) : 0.f;
-
+            f32 gx = flow.dx(ty, tx), gy = flow.dy(ty, tx);
+            int igx = (int)std::lround(gx), igy = (int)std::lround(gy);
             int oy = ty * tile_size, ox = tx * tile_size;
-            f32 best = 1e30f, bestdx = gx, bestdy = gy;
 
+            f32 best = 1e30f;
+            int best_dx = 0, best_dy = 0;
             for (int sdy = -search_radius; sdy <= search_radius; ++sdy) {
                 for (int sdx = -search_radius; sdx <= search_radius; ++sdx) {
-                    f32 fdx = gx + sdx, fdy = gy + sdy;
                     f32 cost = 0.f;
                     for (int i = 0; i < tile_size; ++i) {
                         int ry = oy + i;
@@ -44,78 +62,65 @@ static FlowField block_match_level(const Image& ref, const Image& moving,
                         for (int j = 0; j < tile_size; ++j) {
                             int rx = ox + j;
                             if (rx >= ref.w) break;
-                            f32 m = sample(moving, ry + fdy, rx + fdx);
-                            f32 d = ref.at(ry, rx) - m;
-                            cost += use_l1 ? std::fabs(d) : d * d;
+                            int my = ry + igy + sdy;
+                            int mx = rx + igx + sdx;
+                            f32 m = 0.f;
+                            if (moving.inside(my, mx)) m = moving.at(my, mx);
+                            cost += std::fabs(ref.at(ry, rx) - m);
                         }
                     }
-                    if (cost < best) { best = cost; bestdx = fdx; bestdy = fdy; }
+                    if (cost < best) { best = cost; best_dx = sdx; best_dy = sdy; }
                 }
             }
-            flow.dx(ty, tx) = bestdx;
-            flow.dy(ty, tx) = bestdy;
+            flow.dx(ty, tx) = gx + (f32)best_dx;
+            flow.dy(ty, tx) = gy + (f32)best_dy;
         }
     });
-    return flow;
 }
 
-// Nearest-neighbour resize of a flow field to a new tile grid, scaling the
-// vectors by `mul` (the pixel-size ratio between the two levels).
-static FlowField upscale_flow(const FlowField& in, int ny, int nx, f32 mul) {
-    FlowField out(ny, nx);
-    for (int ty = 0; ty < ny; ++ty) {
-        for (int tx = 0; tx < nx; ++tx) {
-            int sy = in.ny > 0 ? std::min((int)((f32)ty / ny * in.ny), in.ny - 1) : 0;
-            int sx = in.nx > 0 ? std::min((int)((f32)tx / nx * in.nx), in.nx - 1) : 0;
-            out.dx(ty, tx) = in.dx(sy, sx) * mul;
-            out.dy(ty, tx) = in.dy(sy, sx) * mul;
-        }
-    }
-    return out;
-}
-
-// Inverse-compositional Lucas-Kanade (ICA) refinement at the finest level.
-// Solves a per-tile 2x2 system from the reference gradients (Alg. 3).
-static void ica_refine(const Image& ref, const Image& grad, const Image& moving,
-                       FlowField& flow, int tile_size, int n_iter, int num_threads) {
-    int ny = flow.ny, nx = flow.nx;
+// Per-level ICA (ICA.py): uses precomputed tile Hessian + Sobel gradients.
+static void ica_refine_level(const Image& ref, const Image& gradx, const Image& grady,
+                             const TileHessian& hess, const Image& moving,
+                             FlowField& flow, int tile_size, int n_iter, int num_threads) {
+    const int ny = flow.ny, nx = flow.nx;
     parallel_rows(ny, num_threads, [&](int ty) {
         for (int tx = 0; tx < nx; ++tx) {
-            int oy = ty * tile_size, ox = tx * tile_size;
-
-            // Hessian H = sum(J^T J) over the tile (constant across iterations).
-            f32 h00 = 0, h01 = 0, h11 = 0;
-            for (int i = 0; i < tile_size; ++i) {
-                int gy = oy + i;
-                if (gy >= grad.h) break;
-                for (int j = 0; j < tile_size; ++j) {
-                    int gx = ox + j;
-                    if (gx >= grad.w) break;
-                    f32 dx = grad.at(gy, gx, 0), dy = grad.at(gy, gx, 1);
-                    h00 += dx * dx; h01 += dx * dy; h11 += dy * dy;
-                }
-            }
+            f32 A00 = hess.v00(ty, tx), A01 = hess.v01(ty, tx), A11 = hess.v11(ty, tx);
             f32 ixx, ixy, iyy;
-            if (!invert_sym_2x2(h00, h01, h11, ixx, ixy, iyy)) continue;
+            if (!invert_sym_2x2(A00, A01, A11, ixx, ixy, iyy)) continue;
 
             f32 fx = flow.dx(ty, tx), fy = flow.dy(ty, tx);
+            int oy = ty * tile_size, ox = tx * tile_size;
+
             for (int it = 0; it < n_iter; ++it) {
-                f32 b0 = 0, b1 = 0;
+                f32 B0 = 0.f, B1 = 0.f;
                 for (int i = 0; i < tile_size; ++i) {
-                    int gy = oy + i;
-                    if (gy >= grad.h) break;
+                    int y = oy + i;
+                    if (y >= ref.h) break;
                     for (int j = 0; j < tile_size; ++j) {
-                        int gx = ox + j;
-                        if (gx >= grad.w) break;
-                        f32 dxg = grad.at(gy, gx, 0), dyg = grad.at(gy, gx, 1);
-                        f32 diff = sample(moving, gy + fy, gx + fx) - ref.at(gy, gx);
-                        b0 += dxg * diff; b1 += dyg * diff;
+                        int x = ox + j;
+                        if (x >= ref.w) break;
+                        f32 lgx = gradx.at(y, x), lgy = grady.at(y, x);
+                        f32 frac_x = fx - std::floor(fx);
+                        f32 frac_y = fy - std::floor(fy);
+                        int flx = x + (int)std::floor(fx);
+                        int fly = y + (int)std::floor(fy);
+                        f32 m00 = moving.inside(fly, flx) ? moving.at(fly, flx) : 0.f;
+                        f32 m01 = moving.inside(fly, flx + 1) ? moving.at(fly, flx + 1) : 0.f;
+                        f32 m10 = moving.inside(fly + 1, flx) ? moving.at(fly + 1, flx) : 0.f;
+                        f32 m11 = moving.inside(fly + 1, flx + 1) ? moving.at(fly + 1, flx + 1) : 0.f;
+                        f32 top = m00 + (m01 - m00) * frac_x;
+                        f32 bot = m10 + (m11 - m10) * frac_x;
+                        f32 mov = top + (bot - top) * frac_y;
+                        f32 gradt = mov - ref.at(y, x);
+                        B0 += -lgx * gradt;
+                        B1 += -lgy * gradt;
                     }
                 }
-                // delta = H^-1 b
-                f32 ddx = ixx * b0 + ixy * b1;
-                f32 ddy = ixy * b0 + iyy * b1;
-                fx -= ddx; fy -= ddy;
+                f32 dfx = ixx * B0 + ixy * B1;
+                f32 dfy = ixy * B0 + iyy * B1;
+                fx += dfx;
+                fy += dfy;
             }
             flow.dx(ty, tx) = fx;
             flow.dy(ty, tx) = fy;
@@ -123,36 +128,106 @@ static void ica_refine(const Image& ref, const Image& grad, const Image& moving,
     });
 }
 
-FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
-                const Image& moving_grey, const Config& cfg, int tile_size) {
+// Bayer: convert grey-space flow/tiles to raw-space for merge.py indexing.
+static FlowField flow_to_raw_grid(const FlowField& grey_flow, bool bayer_mode) {
+    if (!bayer_mode) return grey_flow;
+    FlowField out(grey_flow.ny * 2, grey_flow.nx * 2);
+    for (int ty = 0; ty < out.ny; ++ty) {
+        for (int tx = 0; tx < out.nx; ++tx) {
+            int sy = std::min(ty / 2, grey_flow.ny - 1);
+            int sx = std::min(tx / 2, grey_flow.nx - 1);
+            out.dx(ty, tx) = grey_flow.dx(sy, sx) * 2.f;
+            out.dy(ty, tx) = grey_flow.dy(sy, sx) * 2.f;
+        }
+    }
+    return out;
+}
+
+static void align_level(const Image& ref_lvl, const Image& moving_lvl,
+                        const TileHessian& hess, FlowField& flow,
+                        int list_id, int metric_idx, const Config& cfg) {
+    int tile_size = cfg.bm_tile_sizes[list_id];
+    int search_radius = cfg.bm_search_radii[list_id];
+    const std::string& metric = cfg.bm_metrics[metric_idx];
+
+    if (metric == "L2")
+        block_match_l2_fft(ref_lvl, moving_lvl, flow, tile_size, search_radius, cfg.num_threads);
+    else
+        block_match_l1(ref_lvl, moving_lvl, flow, tile_size, search_radius, cfg.num_threads);
+
+    Image gradx, grady;
+    compute_gradients_sobel_same(ref_lvl, gradx, grady);
+    ica_refine_level(ref_lvl, gradx, grady, hess, moving_lvl, flow,
+                     tile_size, cfg.ica_n_iter, cfg.num_threads);
+}
+
+} // namespace
+
+AlignmentRef init_alignment(const Image& ref_grey, const Config& cfg) {
+    AlignmentRef aref;
+    int finest_ts = cfg.bm_tile_sizes.empty() ? 16 : cfg.bm_tile_sizes[0];
+    aref.finest_tile_size = finest_ts;
+
+    Image padded = pad_grey_circular(ref_grey, finest_ts);
+    aref.pyramid = build_pyramid(padded, cfg.bm_factors);
+
+    int nlev = (int)aref.pyramid.levels.size();
+    aref.hessians.resize(nlev);
+    for (int lvl = 0; lvl < nlev; ++lvl) {
+        int list_id = lvl; // pyramid index 0 = finest = list_id 0
+        int ts = cfg.bm_tile_sizes[list_id];
+        Image gradx, grady;
+        compute_gradients_sobel_same(aref.pyramid.levels[lvl], gradx, grady);
+        aref.hessians[lvl] = compute_tile_hessian(gradx, grady, ts, cfg.num_threads);
+    }
+    return aref;
+}
+
+FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const Config& cfg) {
     Pyramid mov_pyr = build_pyramid(moving_grey, cfg.bm_factors);
+    int nlev = (int)aref.pyramid.levels.size();
+    FlowField flow;
 
-    int nlev = (int)ref_pyr.levels.size();
-    FlowField flow; // empty => zero init at coarsest level
+    for (int l = 0; l < nlev; ++l) {
+        int lvl = nlev - 1 - l; // coarse -> fine
+        const Image& ref_lvl = aref.pyramid.levels[lvl];
+        const Image& mov_lvl = mov_pyr.levels[lvl];
+        int list_id = lvl;
+        int ts = cfg.bm_tile_sizes[list_id];
+        int ny, nx;
+        tile_grid(ref_lvl, ts, ny, nx);
 
-    // Coarse (last) -> fine (first).
-    for (int lvl = nlev - 1; lvl >= 0; --lvl) {
-        const Image& r = ref_pyr.levels[lvl];
-        const Image& m = mov_pyr.levels[lvl];
-        int ts = std::max(4, tile_size); // tile size in this level's pixels
-        int radius = (lvl < (int)cfg.bm_search_radii.size()) ? cfg.bm_search_radii[lvl] : 2;
-        bool use_l1 = (lvl == 0); // reference uses L1 at the finest scale
+        if (flow.nx == 0) {
+            flow = FlowField(ny, nx);
+        } else {
+            int prev_list = lvl + 1;
+            int prev_ts = cfg.bm_tile_sizes[prev_list];
+            int up_factor = cfg.bm_factors[prev_list];
+            flow = upscale_flow_lvl(flow, ny, nx, ts, prev_ts, up_factor);
+        }
 
-        int ny = std::max(1, r.h / ts);
-        int nx = std::max(1, r.w / ts);
-
-        FlowField init = (flow.nx == 0) ? FlowField(ny, nx)
-                                        : upscale_flow(flow, ny, nx,
-                                              lvl + 1 < nlev
-                                                  ? (f32)ref_pyr.abs_factors[lvl + 1] / ref_pyr.abs_factors[lvl]
-                                                  : 1.f);
-        flow = block_match_level(r, m, ts, radius, init, use_l1, cfg.num_threads);
+        align_level(ref_lvl, mov_lvl, aref.hessians[lvl], flow, list_id, l, cfg);
     }
 
-    // ICA refinement on the finest grey image.
-    Image grad = compute_gradients(ref_grey);
-    ica_refine(ref_grey, grad, moving_grey, flow, tile_size, cfg.ica_n_iter, cfg.num_threads);
-    return flow;
+    return flow_to_raw_grid(flow, cfg.bayer_mode);
+}
+
+// Legacy wrapper used by in-memory pipeline.cpp.
+FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
+                const Image& moving_grey, const Config& cfg, int tile_size) {
+    (void)tile_size;
+    AlignmentRef aref;
+    aref.pyramid = ref_pyr;
+    aref.finest_tile_size = cfg.bm_tile_sizes.empty() ? 16 : cfg.bm_tile_sizes[0];
+    int nlev = (int)ref_pyr.levels.size();
+    aref.hessians.resize(nlev);
+    for (int lvl = 0; lvl < nlev; ++lvl) {
+        int ts = cfg.bm_tile_sizes[lvl];
+        Image gradx, grady;
+        compute_gradients_sobel_same(ref_pyr.levels[lvl], gradx, grady);
+        aref.hessians[lvl] = compute_tile_hessian(gradx, grady, ts, cfg.num_threads);
+    }
+    return align_frame(aref, moving_grey, cfg);
 }
 
 } // namespace hhsr
