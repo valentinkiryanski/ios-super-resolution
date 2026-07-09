@@ -197,7 +197,6 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
     CovField ref_covs = estimate_kernels(ref, work);
     ref = Image();
     AlignmentRef align_ref = init_alignment(ref_grey, work);
-    align_ref.full_res_grey = work.bayer_mode;
 
     fs::path cache = fs::path(dng_path).parent_path() /
                      (fs::path(dng_path).stem().string() + "_cache");

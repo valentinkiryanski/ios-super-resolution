@@ -8,7 +8,7 @@ namespace hhsr {
 namespace {
 
 constexpr int kNoiseLevels = 1000;
-constexpr int kNoisePatches = 5000;
+constexpr int kNoisePatches = 800;
 constexpr float kTol = 3.f;
 
 static float get_non_linearity_xmin(float alpha, float beta) {
@@ -92,6 +92,12 @@ static void regular_mc(float alpha, float beta, std::vector<float>& sigmas, std:
 } // namespace
 
 void build_noise_curves(Config& cfg) {
+    static float cached_alpha = -1.f, cached_beta = -1.f;
+    if (cfg.noise_curves_ready &&
+        cfg.noise_std_curve.size() == (size_t)kNoiseLevels + 1 &&
+        cfg.alpha == cached_alpha && cfg.beta == cached_beta)
+        return;
+
     const int n = kNoiseLevels + 1;
     std::vector<float> sigmas(n), diffs(n);
     std::vector<float> brightness(n);
@@ -125,6 +131,8 @@ void build_noise_curves(Config& cfg) {
     cfg.noise_std_curve = std::move(sigmas);
     cfg.noise_diff_curve = std::move(diffs);
     cfg.noise_curves_ready = (int)cfg.noise_std_curve.size() == n;
+    cached_alpha = cfg.alpha;
+    cached_beta = cfg.beta;
 }
 
 } // namespace hhsr

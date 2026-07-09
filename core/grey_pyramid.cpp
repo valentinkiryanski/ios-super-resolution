@@ -1,33 +1,43 @@
 #include "stages.h"
-#include "fft_util.h"
 #include "parallel.h"
 
 namespace hhsr {
 
 namespace {
 
-static void fft_lowpass_rows(Image& grey, int num_threads) {
-    const int h = grey.h, w = grey.w;
-    std::vector<c64> row((size_t)w);
+// Separable [1,2,1]/4 binomial (two passes ≈ FFT-grey low-pass, but O(pixels)).
+static void binomial_blur_separable(Image& img, int num_threads) {
+    const int h = img.h, w = img.w;
+    Image tmp(h, w, 1);
     parallel_rows(h, num_threads, [&](int y) {
-        for (int x = 0; x < w; ++x)
-            row[(size_t)x] = c64(grey.at(y, x), 0.f);
-        fft_lowpass_1d(row);
-        for (int x = 0; x < w; ++x)
-            grey.at(y, x) = row[(size_t)x].real();
+        for (int x = 0; x < w; ++x) {
+            f32 l = img.at(y, std::max(0, x - 1));
+            f32 c = img.at(y, x);
+            f32 r = img.at(y, std::min(w - 1, x + 1));
+            tmp.at(y, x) = 0.25f * l + 0.5f * c + 0.25f * r;
+        }
+    });
+    parallel_rows(h, num_threads, [&](int y) {
+        for (int x = 0; x < w; ++x) {
+            f32 u = tmp.at(std::max(0, y - 1), x);
+            f32 c = tmp.at(y, x);
+            f32 d = tmp.at(std::min(h - 1, y + 1), x);
+            img.at(y, x) = 0.25f * u + 0.5f * c + 0.25f * d;
+        }
     });
 }
 
-static void fft_lowpass_cols(const Image& src, Image& dst, int num_threads) {
-    const int h = src.h, w = src.w;
-    std::vector<c64> col((size_t)h);
-    parallel_rows(w, num_threads, [&](int x) {
-        for (int y = 0; y < h; ++y)
-            col[(size_t)y] = c64(src.at(y, x), 0.f);
-        fft_lowpass_1d(col);
-        for (int y = 0; y < h; ++y)
-            dst.at(y, x) = col[(size_t)y].real();
-    });
+static Image decimate_grey(const Image& grey) {
+    int gh = grey.h / 2, gw = grey.w / 2;
+    Image out(gh, gw, 1);
+    for (int y = 0; y < gh; ++y) {
+        for (int x = 0; x < gw; ++x) {
+            f32 s = grey.at(2 * y, 2 * x) + grey.at(2 * y, 2 * x + 1) +
+                    grey.at(2 * y +  1, 2 * x) + grey.at(2 * y + 1, 2 * x + 1);
+            out.at(y, x) = 0.25f * s;
+        }
+    }
+    return out;
 }
 
 } // namespace
@@ -52,10 +62,12 @@ Image compute_grey_align(const Image& raw, bool bayer_mode, int num_threads) {
     for (int y = 0; y < raw.h; ++y)
         for (int x = 0; x < raw.w; ++x)
             grey.at(y, x) = raw.at(y, x);
-    fft_lowpass_rows(grey, num_threads);
-    Image out(raw.h, raw.w, 1);
-    fft_lowpass_cols(grey, out, num_threads);
-    return out;
+    // Two separable binomial passes approximate Python FFT-grey; decimate for
+    // half-res alignment (same tile count as the stable build, much faster than
+    // full-res per-row FFT + full-res block matching).
+    binomial_blur_separable(grey, num_threads);
+    binomial_blur_separable(grey, num_threads);
+    return decimate_grey(grey);
 }
 
 static Image downsample_by(const Image& src, int factor) {
