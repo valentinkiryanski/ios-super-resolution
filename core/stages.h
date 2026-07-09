@@ -4,6 +4,7 @@
 // reference (grey/pyramid, alignment, robustness, kernels, merge).
 //
 #include "types.h"
+#include "fft_util.h"
 #include <vector>
 
 namespace hhsr {
@@ -40,11 +41,14 @@ TileHessian compute_tile_hessian(const Image& gradx, const Image& grady, int til
 Image gaussian_blur(const Image& src, float sigma);
 
 // ---- align.cpp ----------------------------------------------------------
-// Reference-side alignment prep (Alg. 2 init). Stores pyramid + per-level
-// Hessians only — no precomputed tile FFTs (computed on demand to save RAM).
+// Reference-side alignment prep (Alg. 2 init). Caches pyramid, per-level
+// Hessians/Sobel gradients, and ref tile FFTs for L2 levels (computed once).
 struct AlignmentRef {
     Pyramid pyramid;
     std::vector<TileHessian> hessians; // index matches pyramid.levels (0 = finest)
+    std::vector<Image> gradx_levels;
+    std::vector<Image> grady_levels;
+    std::vector<std::vector<std::vector<c64>>> ref_l2_ffts; // [level][tile], empty if L1
     int finest_tile_size = 16;
     bool full_res_grey = false; // true only when align grey matches raw resolution
 };
@@ -55,9 +59,13 @@ AlignmentRef init_alignment(const Image& ref_grey, const Config& cfg);
 FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const Config& cfg);
 
 // FFT L2 block matching for one pyramid level (block_matching.py).
+void precompute_ref_l2_ffts(const Image& ref_lvl, int tile_size, int search_radius,
+                            std::vector<std::vector<c64>>& out, int num_threads);
+
 void block_match_l2_fft(const Image& ref_lvl, const Image& moving_lvl,
                         FlowField& flow, int tile_size, int search_radius,
-                        int num_threads);
+                        int num_threads,
+                        const std::vector<std::vector<c64>>* ref_fft_cache = nullptr);
 
 // Legacy whole-pyramid entry (in-memory pipeline).
 FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,

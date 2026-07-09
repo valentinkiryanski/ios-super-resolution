@@ -17,14 +17,20 @@ namespace hhsr {
 inline int resolve_threads(int requested) {
     if (requested > 0) return requested;
     unsigned hc = std::thread::hardware_concurrency();
-    return hc == 0 ? 4 : (int)hc;
+    int n = hc == 0 ? 4 : (int)hc;
+#ifdef __APPLE__
+    // Cap at 6 performance cores — avoids oversubscription and thermal spikes.
+    n = std::min(n, 6);
+#endif
+    return n;
 }
 
 inline void parallel_rows(int rows, int num_threads, const std::function<void(int)>& body) {
     if (rows <= 0) return;
 #ifdef __APPLE__
     const int nt = resolve_threads(num_threads);
-    const int chunk = std::max(1, (rows + nt * 4 - 1) / (nt * 4));
+    // One chunk per worker — fewer GCD dispatches, less overhead/energy.
+    const int chunk = std::max(1, (rows + nt - 1) / nt);
     const int nblocks = (rows + chunk - 1) / chunk;
     dispatch_apply((size_t)nblocks,
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),

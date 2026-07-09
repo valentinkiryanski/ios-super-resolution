@@ -134,19 +134,19 @@ static FlowField flow_to_raw_grid(const FlowField& grey_flow, bool bayer_mode, b
 }
 
 static void align_level(const Image& ref_lvl, const Image& moving_lvl,
-                        const TileHessian& hess, FlowField& flow,
-                        int list_id, int metric_idx, const Config& cfg) {
+                        const TileHessian& hess, const Image& gradx, const Image& grady,
+                        FlowField& flow, int list_id, int metric_idx, const Config& cfg,
+                        const std::vector<std::vector<c64>>* ref_fft_cache) {
     int tile_size = cfg.bm_tile_sizes[list_id];
     int search_radius = cfg.bm_search_radii[list_id];
     const std::string& metric = cfg.bm_metrics[metric_idx];
 
     if (metric == "L2")
-        block_match_l2_fft(ref_lvl, moving_lvl, flow, tile_size, search_radius, cfg.num_threads);
+        block_match_l2_fft(ref_lvl, moving_lvl, flow, tile_size, search_radius,
+                           cfg.num_threads, ref_fft_cache);
     else
         block_match_l1(ref_lvl, moving_lvl, flow, tile_size, search_radius, cfg.num_threads);
 
-    Image gradx, grady;
-    compute_gradients_sobel_same(ref_lvl, gradx, grady);
     ica_refine_level(ref_lvl, gradx, grady, hess, moving_lvl, flow,
                      tile_size, cfg.ica_n_iter, cfg.num_threads);
 }
@@ -163,12 +163,20 @@ AlignmentRef init_alignment(const Image& ref_grey, const Config& cfg) {
 
     int nlev = (int)aref.pyramid.levels.size();
     aref.hessians.resize(nlev);
+    aref.gradx_levels.resize(nlev);
+    aref.grady_levels.resize(nlev);
+    aref.ref_l2_ffts.resize(nlev);
     for (int lvl = 0; lvl < nlev; ++lvl) {
         int list_id = lvl; // pyramid index 0 = finest = list_id 0
         int ts = cfg.bm_tile_sizes[list_id];
-        Image gradx, grady;
-        compute_gradients_sobel_same(aref.pyramid.levels[lvl], gradx, grady);
-        aref.hessians[lvl] = compute_tile_hessian(gradx, grady, ts, cfg.num_threads);
+        compute_gradients_sobel_same(aref.pyramid.levels[lvl],
+                                     aref.gradx_levels[lvl], aref.grady_levels[lvl]);
+        aref.hessians[lvl] = compute_tile_hessian(aref.gradx_levels[lvl], aref.grady_levels[lvl],
+                                                  ts, cfg.num_threads);
+        if (list_id < (int)cfg.bm_metrics.size() && cfg.bm_metrics[list_id] == "L2") {
+            precompute_ref_l2_ffts(aref.pyramid.levels[lvl], ts, cfg.bm_search_radii[list_id],
+                                   aref.ref_l2_ffts[lvl], cfg.num_threads);
+        }
     }
     return aref;
 }
@@ -200,7 +208,13 @@ FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const 
             flow = upscale_flow_lvl(flow, ny, nx, ts, prev_ts, up_factor);
         }
 
-        align_level(ref_lvl, mov_lvl, aref.hessians[lvl], flow, list_id, list_id, cfg);
+        const std::vector<std::vector<c64>>* ref_cache = nullptr;
+        if (!aref.ref_l2_ffts.empty() && list_id < (int)aref.ref_l2_ffts.size() &&
+            !aref.ref_l2_ffts[list_id].empty())
+            ref_cache = &aref.ref_l2_ffts[list_id];
+
+        align_level(ref_lvl, mov_lvl, aref.hessians[lvl], aref.gradx_levels[lvl],
+                    aref.grady_levels[lvl], flow, list_id, list_id, cfg, ref_cache);
     }
 
     return flow_to_raw_grid(flow, cfg.bayer_mode, aref.full_res_grey);
@@ -209,17 +223,25 @@ FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const 
 // Legacy wrapper used by in-memory pipeline.cpp.
 FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
                 const Image& moving_grey, const Config& cfg, int tile_size) {
+    (void)ref_grey;
     (void)tile_size;
     AlignmentRef aref;
     aref.pyramid = ref_pyr;
     aref.finest_tile_size = cfg.bm_tile_sizes.empty() ? 16 : cfg.bm_tile_sizes[0];
     int nlev = (int)ref_pyr.levels.size();
     aref.hessians.resize(nlev);
+    aref.gradx_levels.resize(nlev);
+    aref.grady_levels.resize(nlev);
+    aref.ref_l2_ffts.resize(nlev);
     for (int lvl = 0; lvl < nlev; ++lvl) {
         int ts = cfg.bm_tile_sizes[lvl];
-        Image gradx, grady;
-        compute_gradients_sobel_same(ref_pyr.levels[lvl], gradx, grady);
-        aref.hessians[lvl] = compute_tile_hessian(gradx, grady, ts, cfg.num_threads);
+        compute_gradients_sobel_same(ref_pyr.levels[lvl], aref.gradx_levels[lvl], aref.grady_levels[lvl]);
+        aref.hessians[lvl] = compute_tile_hessian(aref.gradx_levels[lvl], aref.grady_levels[lvl],
+                                                  ts, cfg.num_threads);
+        if (lvl < (int)cfg.bm_metrics.size() && cfg.bm_metrics[lvl] == "L2") {
+            precompute_ref_l2_ffts(ref_pyr.levels[lvl], ts, cfg.bm_search_radii[lvl],
+                                   aref.ref_l2_ffts[lvl], cfg.num_threads);
+        }
     }
     return align_frame(aref, moving_grey, cfg);
 }

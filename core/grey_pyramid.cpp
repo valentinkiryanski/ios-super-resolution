@@ -46,9 +46,10 @@ Image compute_grey_decimate(const Image& raw, bool bayer_mode) {
 Image compute_grey_align(const Image& raw, bool bayer_mode, int num_threads) {
     if (!bayer_mode) return raw;
     Image grey(raw.h, raw.w, 1);
-    for (int y = 0; y < raw.h; ++y)
+    parallel_rows(raw.h, num_threads, [&](int y) {
         for (int x = 0; x < raw.w; ++x)
             grey.at(y, x) = raw.at(y, x);
+    });
     // Two separable binomial passes approximate Python FFT-grey low-pass at full
     // resolution (paper §3.2: subpixel alignment on the grey pyramid).
     binomial_blur_separable(grey, num_threads);

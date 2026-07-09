@@ -65,26 +65,30 @@ static f32 dogson_w(f32 d) {
 }
 
 // Upscale+warp guide-res stats to raw coords (robustness.py upscale_warp_stats).
-static bool dogson_sample(const Image& lr, int ch, int raw_y, int raw_x,
-                          f32 flow_x, f32 flow_y, int upscale, f32& out) {
+static bool dogson_sample_channels(const Image& lr, int raw_y, int raw_x,
+                                   f32 flow_x, f32 flow_y, int upscale, int nc,
+                                   f32* out) {
     f32 lr_y = (raw_y + flow_y + 0.5f) / (f32)upscale - 0.5f;
     f32 lr_x = (raw_x + flow_x + 0.5f) / (f32)upscale - 0.5f;
     if (lr_y < 0.f || lr_x < 0.f || lr_y >= (f32)lr.h || lr_x >= (f32)lr.w)
         return false;
     int cy = (int)std::lround(lr_y), cx = (int)std::lround(lr_x);
-    f32 acc = 0.f, wacc = 0.f;
+    for (int c = 0; c < nc; ++c) out[c] = 0.f;
+    f32 wacc = 0.f;
     for (int i = -1; i <= 1; ++i) {
         int yy = (int)clampf((f32)(cy + i), 0.f, (f32)(lr.h - 1));
         f32 wy = dogson_w((f32)yy - lr_y);
         for (int j = -1; j <= 1; ++j) {
             int xx = (int)clampf((f32)(cx + j), 0.f, (f32)(lr.w - 1));
             f32 w = wy * dogson_w((f32)xx - lr_x);
-            acc += w * lr.at(yy, xx, ch);
+            for (int c = 0; c < nc; ++c)
+                out[c] += w * lr.at(yy, xx, c);
             wacc += w;
         }
     }
     if (wacc < 1e-8f) return false;
-    out = acc / wacc;
+    f32 inv = 1.f / wacc;
+    for (int c = 0; c < nc; ++c) out[c] *= inv;
     return true;
 }
 
@@ -146,18 +150,17 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
             f32 fx = flow.dx(ty, tx), fy = flow.dy(ty, tx);
 
             f32 d_sq = 0.f, sigma_sq = 0.f;
-            bool oob = false;
+            f32 rm[3], rs[3], cm[3];
+            if (!dogson_sample_channels(ref_stats.means, y, x, 0.f, 0.f, up, nc, rm) ||
+                !dogson_sample_channels(ref_stats.stds, y, x, 0.f, 0.f, up, nc, rs) ||
+                !dogson_sample_channels(cmeans, y, x, fx, fy, up, nc, cm)) {
+                R.at(y, x) = 0.f;
+                continue;
+            }
             for (int c = 0; c < nc; ++c) {
-                f32 rm, rs, cm;
-                if (!dogson_sample(ref_stats.means, c, y, x, 0.f, 0.f, up, rm) ||
-                    !dogson_sample(ref_stats.stds, c, y, x, 0.f, 0.f, up, rs) ||
-                    !dogson_sample(cmeans, c, y, x, fx, fy, up, cm)) {
-                    oob = true;
-                    break;
-                }
-                f32 dp = std::fabs(rm - cm);
+                f32 dp = std::fabs(rm[c] - cm[c]);
 
-                f32 brightness = clampf(rm, 0.f, 1.f);
+                f32 brightness = clampf(rm[c], 0.f, 1.f);
                 f32 sigma_t_sq, d_t_sq;
                 if (cfg.noise_curves_ready && cfg.noise_std_curve.size() > 1) {
                     int id_noise = (int)std::lround(1000.f * brightness);
@@ -171,15 +174,11 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
                     d_t_sq = sigma_t_sq;
                 }
 
-                sigma_sq += std::max(rs, sigma_t_sq);
+                sigma_sq += std::max(rs[c], sigma_t_sq);
 
                 f32 dp_sq = dp * dp;
                 f32 shrink = dp_sq / (dp_sq + d_t_sq);
                 d_sq += dp_sq * shrink * shrink;
-            }
-            if (oob) {
-                R.at(y, x) = 0.f;
-                continue;
             }
             f32 s = S[(size_t)ty * tnx + tx];
             R.at(y, x) = clampf(s * std::exp(-d_sq / std::max(sigma_sq, 1e-8f)) - cfg.r_t, 0.f, 1.f);
@@ -188,7 +187,7 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
 
     // Alg. 9: 5x5 local minimum at raw resolution.
     Image r(rh, rw, 1);
-    for (int y = 0; y < rh; ++y) {
+    parallel_rows(rh, cfg.num_threads, [&](int y) {
         for (int x = 0; x < rw; ++x) {
             f32 mn = 1e30f;
             for (int i = -2; i <= 2; ++i) {
@@ -200,7 +199,7 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
             }
             r.at(y, x) = mn;
         }
-    }
+    });
     return r;
 }
 
