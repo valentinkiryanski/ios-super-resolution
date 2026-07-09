@@ -184,13 +184,16 @@ struct CameraView: View {
     private var backLensPicker: some View {
         HStack(spacing: 18) {
             if cam.availableCameras.contains(.ultraWide) {
-                lensChip(title: "0.5×", selected: cam.cameraSelection == .ultraWide) {
-                    cam.setCamera(.ultraWide)
+                lensChip(title: "0.5×", selected: cam.lensZoomMode == .ultraWide) {
+                    cam.setLensZoom(.ultraWide)
                 }
             }
             if cam.availableCameras.contains(.wide) {
-                lensChip(title: "1×", selected: cam.cameraSelection == .wide) {
-                    cam.setCamera(.wide)
+                lensChip(title: "1×", selected: cam.lensZoomMode == .wide1x) {
+                    cam.setLensZoom(.wide1x)
+                }
+                lensChip(title: "2×", selected: cam.lensZoomMode == .wide2x) {
+                    cam.setLensZoom(.wide2x)
                 }
             }
         }

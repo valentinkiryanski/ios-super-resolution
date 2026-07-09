@@ -20,6 +20,28 @@ enum CameraSelection: String, CaseIterable, Identifiable {
     }
 }
 
+/// Lens/zoom mode for back-camera RAW capture (2× = center crop before SR).
+enum LensZoomMode: Equatable {
+    case ultraWide
+    case wide1x
+    case wide2x
+
+    var label: String {
+        switch self {
+        case .ultraWide: return "0.5×"
+        case .wide1x: return "1×"
+        case .wide2x: return "2×"
+        }
+    }
+
+    var cropFactor: Int {
+        switch self {
+        case .wide2x: return 2
+        default: return 1
+        }
+    }
+}
+
 /// Owns the capture session, performs a Bayer RAW (DNG) burst, then runs
 /// the multi-frame super-resolution pipeline on a background queue.
 final class CameraModel: NSObject, ObservableObject {
@@ -34,6 +56,7 @@ final class CameraModel: NSObject, ObservableObject {
     @Published var lastThumbnail: UIImage?
     @Published var permissionDenied = false
     @Published var cameraSelection: CameraSelection = .wide
+    @Published var lensZoomMode: LensZoomMode = .wide1x
     @Published var availableCameras: [CameraSelection] = [.wide]
     @Published var frameCount: Int = 4 {
         didSet {
@@ -185,8 +208,24 @@ final class CameraModel: NSObject, ObservableObject {
             guard selection != self.activeCameraSelection else { return }
             if selection != .front { self.lastBackSelection = selection }
             self.activeCameraSelection = selection
-            DispatchQueue.main.async { self.cameraSelection = selection }
+            DispatchQueue.main.async {
+                self.cameraSelection = selection
+                if selection == .ultraWide { self.lensZoomMode = .ultraWide }
+            }
             self.switchCameraDevice(to: selection)
+        }
+    }
+
+    func setLensZoom(_ mode: LensZoomMode) {
+        guard !isBusy else { return }
+        lensZoomMode = mode
+        switch mode {
+        case .ultraWide:
+            guard availableCameras.contains(.ultraWide) else { return }
+            setCamera(.ultraWide)
+        case .wide1x, .wide2x:
+            guard availableCameras.contains(.wide) else { return }
+            setCamera(.wide)
         }
     }
 
@@ -435,7 +474,7 @@ final class CameraModel: NSObject, ObservableObject {
         guard !isBusy else { return }
 
         let total = frameCount
-        let lens = cameraSelection.label
+        let lens = lensZoomMode.label
         isBusy = true
         isCapturing = true
         isProcessing = false
@@ -662,10 +701,12 @@ final class CameraModel: NSObject, ObservableObject {
         }
 
         var preview: UIImage?
+        let cropFactor = Int32(lensZoomMode.cropFactor)
         let ok = SRBridge.processDNGs(
             paths,
             toPath: outURL.path,
             scale: 2.0,
+            cropFactor: cropFactor,
             progress: { [weak self] stage, frac in
                 DispatchQueue.main.async {
                     self?.progress = 0.15 + frac * 0.85

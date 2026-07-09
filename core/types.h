@@ -76,6 +76,7 @@ struct CFA {
 // Full pipeline configuration, mirroring configs/default.yaml.
 struct Config {
     float scale = 2.0f;
+    int   input_crop_factor = 1; // 2 = center-crop half-res before SR (3 MP -> 12 MP out).
     bool  bayer_mode = true;
 
     // Noise model: sigma^2 = alpha * I + beta   (already scaled for ISO).
