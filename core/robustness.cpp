@@ -54,15 +54,31 @@ static void local_stats_3x3(const Image& guide, Image& means, Image& vars) {
     }
 }
 
-static inline f32 bilinear(const Image& img, f32 y, f32 x, int ch) {
-    y = clampf(y, 0.f, (f32)(img.h - 1));
-    x = clampf(x, 0.f, (f32)(img.w - 1));
-    int y0 = (int)std::floor(y), x0 = (int)std::floor(x);
-    int y1 = std::min(y0 + 1, img.h - 1), x1 = std::min(x0 + 1, img.w - 1);
-    f32 fy = y - y0, fx = x - x0;
-    f32 top = img.at(y0, x0, ch) * (1 - fx) + img.at(y0, x1, ch) * fx;
-    f32 bot = img.at(y1, x0, ch) * (1 - fx) + img.at(y1, x1, ch) * fx;
-    return top * (1 - fy) + bot * fy;
+static inline f32 dogson_quadratic(f32 x) {
+    x = std::fabs(x);
+    if (x <= 0.5f) return -2.f * x * x + 1.f;
+    if (x <= 1.5f) return x * x - 2.5f * x + 1.5f;
+    return 0.f;
+}
+
+static inline bool dogson_interp(const Image& img, f32 y, f32 x, int ch, f32& out) {
+    if (!(y >= 0.f && y < img.h && x >= 0.f && x < img.w)) return false;
+    int cy = (int)std::lround(y);
+    int cx = (int)std::lround(x);
+    f32 acc = 0.f, wacc = 0.f;
+    for (int i = -1; i <= 1; ++i) {
+        int yy = (int)clampf((f32)(cy + i), 0.f, (f32)(img.h - 1));
+        f32 wy = dogson_quadratic((f32)yy - y);
+        for (int j = -1; j <= 1; ++j) {
+            int xx = (int)clampf((f32)(cx + j), 0.f, (f32)(img.w - 1));
+            f32 w = wy * dogson_quadratic((f32)xx - x);
+            acc += img.at(yy, xx, ch) * w;
+            wacc += w;
+        }
+    }
+    if (wacc <= 1e-8f) return false;
+    out = acc / wacc;
+    return true;
 }
 
 RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
@@ -120,12 +136,19 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
         for (int x = 0; x < gw; ++x) {
             int tx = std::min(x / gts, tnx - 1);
             f32 fx = flow.dx(ty, tx), fy = flow.dy(ty, tx);
+            f32 wy = (f32)y + fy;
+            f32 wx = (f32)x + fx;
 
             f32 d_sq = 0.f, sigma_sq = 0.f;
+            bool valid = true;
             for (int c = 0; c < nc; ++c) {
                 f32 rm = ref_stats.means.at(std::min(y, ref_stats.means.h - 1),
                                             std::min(x, ref_stats.means.w - 1), c);
-                f32 cm = bilinear(cmeans, y + fy, x + fx, c);
+                f32 cm = 0.f;
+                if (!dogson_interp(cmeans, wy, wx, c, cm)) {
+                    valid = false;
+                    break;
+                }
                 f32 dp = std::fabs(rm - cm);
 
                 // Noise model: sigma^2 = alpha*I + beta (affine). This replaces
@@ -142,6 +165,10 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
                 f32 dp_sq = dp * dp;
                 f32 shrink = dp_sq / (dp_sq + d_t_sq);
                 d_sq += dp_sq * shrink * shrink;
+            }
+            if (!valid) {
+                R.at(y, x) = 0.f;
+                continue;
             }
             f32 s = S[(size_t)ty * tnx + tx];
             R.at(y, x) = clampf(s * std::exp(-d_sq / std::max(sigma_sq, 1e-8f)) - cfg.r_t, 0.f, 1.f);
