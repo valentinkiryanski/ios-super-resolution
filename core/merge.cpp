@@ -7,8 +7,8 @@ namespace hhsr {
 // return its inverse [ixx, ixy, iyy]. Returns false if degenerate.
 static inline bool interp_inv_cov(const CovField& covs, f32 kmap_i, f32 kmap_j,
                                   f32& ixx, f32& ixy, f32& iyy) {
-    f32 frac_x = kmap_j - std::floor(kmap_j);
-    f32 frac_y = kmap_i - std::floor(kmap_i);
+    f32 frac_x = kmap_j - (f32)((int)kmap_j);
+    f32 frac_y = kmap_i - (f32)((int)kmap_i);
     int fx = std::max((int)kmap_j, 0), fy = std::max((int)kmap_i, 0);
     int cx = std::min(fx + 1, covs.w - 1), cy = std::min(fy + 1, covs.h - 1);
 
@@ -24,7 +24,7 @@ static inline bool interp_inv_cov(const CovField& covs, f32 kmap_i, f32 kmap_j,
     };
     f32 xx = lerp2(0), xy = lerp2(1), yy = lerp2(3);
     f32 det = xx * yy - xy * xy;
-    if (det == 0.f) return false;
+    if (det <= 1e-12f) return false;
     f32 inv = 1.f / det;
     ixx =  inv * yy; ixy = -inv * xy; iyy = inv * xx;
     return true;

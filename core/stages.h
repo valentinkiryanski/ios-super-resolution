@@ -35,6 +35,7 @@ struct AlignmentRef {
     std::vector<Image> gradx_levels;
     std::vector<Image> grady_levels;
     std::vector<TileHessian> hessians;
+    std::vector<int> tile_sizes;
     int tile_size = 16;
 };
 

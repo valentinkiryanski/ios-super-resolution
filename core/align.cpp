@@ -87,16 +87,18 @@ static FlowField block_match_level(const Image& ref, const Image& moving,
     return flow;
 }
 
-// Nearest-neighbour resize of a flow field to a new tile grid, scaling the
-// vectors by `mul` (the pixel-size ratio between the two levels).
-static FlowField upscale_flow(const FlowField& in, int ny, int nx, f32 mul) {
+static FlowField upscale_flow_level(const FlowField& in, int ny, int nx,
+                                    int new_tile_size, int prev_tile_size,
+                                    int upsampling_factor) {
+    int div = std::max(1, new_tile_size / std::max(1, prev_tile_size));
+    int repeat = std::max(1, upsampling_factor / div);
     FlowField out(ny, nx);
     for (int ty = 0; ty < ny; ++ty) {
         for (int tx = 0; tx < nx; ++tx) {
-            int sy = in.ny > 0 ? std::min((int)((f32)ty / ny * in.ny), in.ny - 1) : 0;
-            int sx = in.nx > 0 ? std::min((int)((f32)tx / nx * in.nx), in.nx - 1) : 0;
-            out.dx(ty, tx) = in.dx(sy, sx) * mul;
-            out.dy(ty, tx) = in.dy(sy, sx) * mul;
+            int sy = in.ny > 0 ? std::min(ty / repeat, in.ny - 1) : 0;
+            int sx = in.nx > 0 ? std::min(tx / repeat, in.nx - 1) : 0;
+            out.dx(ty, tx) = in.dx(sy, sx) * (f32)upsampling_factor;
+            out.dy(ty, tx) = in.dy(sy, sx) * (f32)upsampling_factor;
         }
     }
     return out;
@@ -152,20 +154,25 @@ static FlowField refine_level_ica(const Image& ref, const Image& moving,
 AlignmentRef init_alignment(const Image& ref_grey, const Config& cfg, int tile_size) {
     AlignmentRef aref;
     aref.tile_size = tile_size;
+    aref.tile_sizes = cfg.bm_tile_sizes;
+    if (aref.tile_sizes.empty()) aref.tile_sizes = {tile_size};
     Image ref_padded = pad_grey_circular(ref_grey, tile_size);
     aref.pyramid = build_pyramid(ref_padded, cfg.bm_factors);
 
     int nlev = (int)aref.pyramid.levels.size();
+    while ((int)aref.tile_sizes.size() < nlev)
+        aref.tile_sizes.push_back(aref.tile_sizes.back());
     aref.gradx_levels.resize(nlev);
     aref.grady_levels.resize(nlev);
     aref.hessians.resize(nlev);
     for (int lvl = 0; lvl < nlev; ++lvl) {
-        aref.pyramid.levels[lvl] = pad_grey_circular(aref.pyramid.levels[lvl], tile_size);
+        int ts = std::max(4, aref.tile_sizes[lvl]);
+        aref.pyramid.levels[lvl] = pad_grey_circular(aref.pyramid.levels[lvl], ts);
         compute_gradients_sobel_same(aref.pyramid.levels[lvl],
                                      aref.gradx_levels[lvl], aref.grady_levels[lvl]);
         aref.hessians[lvl] = compute_tile_hessian(aref.gradx_levels[lvl],
                                                   aref.grady_levels[lvl],
-                                                  tile_size, cfg.num_threads);
+                                                  ts, cfg.num_threads);
     }
     return aref;
 }
@@ -175,8 +182,10 @@ FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const 
     Image moving_padded = pad_grey_circular(moving_grey, tile_size);
     Pyramid mov_pyr = build_pyramid(moving_padded, cfg.bm_factors);
     int nlev = (int)aref.pyramid.levels.size();
-    for (int lvl = 0; lvl < nlev; ++lvl)
-        mov_pyr.levels[lvl] = pad_grey_circular(mov_pyr.levels[lvl], tile_size);
+    for (int lvl = 0; lvl < nlev; ++lvl) {
+        int ts = std::max(4, aref.tile_sizes[lvl]);
+        mov_pyr.levels[lvl] = pad_grey_circular(mov_pyr.levels[lvl], ts);
+    }
 
     FlowField flow; // empty => zero init at coarsest level
 
@@ -184,7 +193,7 @@ FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const 
     for (int lvl = nlev - 1; lvl >= 0; --lvl) {
         const Image& r = aref.pyramid.levels[lvl];
         const Image& m = mov_pyr.levels[lvl];
-        int ts = std::max(4, tile_size); // tile size in this level's pixels
+        int ts = std::max(4, aref.tile_sizes[lvl]);
         int radius = (lvl < (int)cfg.bm_search_radii.size()) ? cfg.bm_search_radii[lvl] : 2;
         bool use_l1 = (lvl == 0); // reference uses L1 at the finest scale
 
@@ -192,10 +201,10 @@ FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const 
         int nx = std::max(1, r.w / ts);
 
         FlowField init = (flow.nx == 0) ? FlowField(ny, nx)
-                                        : upscale_flow(flow, ny, nx,
-                                              lvl + 1 < nlev
-                                                  ? (f32)aref.pyramid.abs_factors[lvl + 1] / aref.pyramid.abs_factors[lvl]
-                                                  : 1.f);
+                                        : upscale_flow_level(flow, ny, nx,
+                                              ts,
+                                              aref.tile_sizes[lvl + 1],
+                                              cfg.bm_factors[lvl + 1]);
         flow = block_match_level(r, m, ts, radius, init, use_l1, cfg.num_threads);
         flow = refine_level_ica(r, m, aref.gradx_levels[lvl], aref.grady_levels[lvl],
                                 aref.hessians[lvl], flow, ts, cfg.ica_n_iter, cfg.num_threads);
