@@ -16,12 +16,69 @@ static inline f32 sample(const Image& img, f32 y, f32 x) {
     return top * (1 - fy) + bot * fy;
 }
 
+static inline bool quadratic_peak_2d(const std::vector<f32>& costs, int search_w,
+                                     int best_sx, int best_sy,
+                                     f32& off_x, f32& off_y) {
+    static const f32 A11[9] = {
+        0.25f, -0.5f, 0.25f,
+        0.5f,  -1.0f, 0.5f,
+        0.25f, -0.5f, 0.25f
+    };
+    static const f32 A22[9] = {
+        0.25f,  0.5f, 0.25f,
+       -0.5f,  -1.0f, -0.5f,
+        0.25f,  0.5f, 0.25f
+    };
+    static const f32 A12[9] = {
+        0.25f, 0.f, -0.25f,
+        0.f,   0.f,  0.f,
+       -0.25f, 0.f,  0.25f
+    };
+    static const f32 B1[9] = {
+       -0.125f, 0.f, 0.125f,
+       -0.25f,  0.f, 0.25f,
+       -0.125f, 0.f, 0.125f
+    };
+    static const f32 B2[9] = {
+       -0.125f, -0.25f, -0.125f,
+        0.f,     0.f,    0.f,
+        0.125f,  0.25f,  0.125f
+    };
+
+    f32 a11 = 0.f, a22 = 0.f, a12 = 0.f, b1 = 0.f, b2 = 0.f;
+    int k = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx, ++k) {
+            f32 v = costs[(size_t)(best_sy + dy) * search_w + (best_sx + dx)];
+            a11 += A11[k] * v; a22 += A22[k] * v; a12 += A12[k] * v;
+            b1 += B1[k] * v;   b2 += B2[k] * v;
+        }
+    }
+
+    a11 = std::max(a11, 0.f);
+    a22 = std::max(a22, 0.f);
+    f32 det = a11 * a22 - a12 * a12;
+    if (det < 0.f) {
+        a12 = 0.f;
+        det = a11 * a22;
+    }
+    if (std::fabs(det) <= 1e-8f) return false;
+
+    f32 mux = (a22 * b1 - a12 * b2) / det;
+    f32 muy = (a11 * b2 - a12 * b1) / det;
+    if (std::fabs(mux) > 1.f || std::fabs(muy) > 1.f) return false;
+
+    off_x = -mux;
+    off_y = -muy;
+    return true;
+}
+
 // Block matching at one pyramid level. `init` provides a per-tile flow guess
 // (already scaled to this level's pixels). Returns refined per-tile flow.
 static FlowField block_match_level(const Image& ref, const Image& moving,
                                    int tile_size, int search_radius,
                                    const FlowField& init, bool use_l1,
-                                   int num_threads) {
+                                   f32 peak_threshold, int num_threads) {
     int ny = std::max(1, ref.h / tile_size);
     int nx = std::max(1, ref.w / tile_size);
     FlowField flow(ny, nx);
@@ -36,7 +93,7 @@ static FlowField block_match_level(const Image& ref, const Image& moving,
             f32 search_gy = std::round(gy);
 
             int oy = ty * tile_size, ox = tx * tile_size;
-            f32 best = 1e30f, bestdx = gx, bestdy = gy;
+            f32 best = 1e30f, worst = -1e30f, bestdx = gx, bestdy = gy;
             int best_sx = 0, best_sy = 0;
 
             for (int sdy = -search_radius; sdy <= search_radius; ++sdy) {
@@ -56,6 +113,7 @@ static FlowField block_match_level(const Image& ref, const Image& moving,
                     }
                     if (!use_l1)
                         costs[(size_t)(sdy + search_radius) * search_w + (sdx + search_radius)] = cost;
+                    worst = std::max(worst, cost);
                     if (cost < best) {
                         best = cost;
                         bestdx = fdx;
@@ -65,20 +123,25 @@ static FlowField block_match_level(const Image& ref, const Image& moving,
                     }
                 }
             }
-            if (!use_l1 && best_sx > -search_radius && best_sx < search_radius &&
-                best_sy > -search_radius && best_sy < search_radius) {
-                auto cost_at = [&](int sy, int sx) {
-                    return costs[(size_t)(sy + search_radius) * search_w + (sx + search_radius)];
-                };
-                f32 cx = cost_at(best_sy, best_sx);
-                f32 lx = cost_at(best_sy, best_sx - 1), rx = cost_at(best_sy, best_sx + 1);
-                f32 uy = cost_at(best_sy - 1, best_sx), dy = cost_at(best_sy + 1, best_sx);
-                f32 denx = lx - 2.f * cx + rx;
-                f32 deny = uy - 2.f * cx + dy;
-                if (std::fabs(denx) > 1e-8f)
-                    bestdx += clampf(0.5f * (lx - rx) / denx, -0.5f, 0.5f);
-                if (std::fabs(deny) > 1e-8f)
-                    bestdy += clampf(0.5f * (uy - dy) / deny, -0.5f, 0.5f);
+            if (!use_l1) {
+                bool reject = peak_threshold > 0.f && best + peak_threshold > worst;
+                if (best_sx <= -search_radius || best_sx >= search_radius ||
+                    best_sy <= -search_radius || best_sy >= search_radius) {
+                    reject = true;
+                }
+                if (reject) {
+                    bestdx = gx;
+                    bestdy = gy;
+                } else {
+                    f32 off_x = 0.f, off_y = 0.f;
+                    if (quadratic_peak_2d(costs, search_w,
+                                          best_sx + search_radius,
+                                          best_sy + search_radius,
+                                          off_x, off_y)) {
+                        bestdx += off_x;
+                        bestdy += off_y;
+                    }
+                }
             }
             flow.dx(ty, tx) = bestdx;
             flow.dy(ty, tx) = bestdy;
@@ -205,7 +268,8 @@ FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const 
                                               ts,
                                               aref.tile_sizes[lvl + 1],
                                               cfg.bm_factors[lvl + 1]);
-        flow = block_match_level(r, m, ts, radius, init, use_l1, cfg.num_threads);
+        flow = block_match_level(r, m, ts, radius, init, use_l1,
+                                 cfg.bm_peak_threshold, cfg.num_threads);
         flow = refine_level_ica(r, m, aref.gradx_levels[lvl], aref.grady_levels[lvl],
                                 aref.hessians[lvl], flow, ts, cfg.ica_n_iter, cfg.num_threads);
     }

@@ -88,8 +88,9 @@ static void accumulate(const Image& img, const FlowField* flow, const CovField& 
             f32 lr_mov_j = lr_mov_x - 0.5f, lr_mov_i = lr_mov_y - 0.5f;
 
             f32 val[3] = {0, 0, 0}, acc[3] = {0, 0, 0};
-            for (int di = -1; di <= 1; ++di) {
-                for (int dj = -1; dj <= 1; ++dj) {
+            int rad = std::max(1, cfg.merge_radius);
+            for (int di = -rad; di <= rad; ++di) {
+                for (int dj = -rad; dj <= rad; ++dj) {
                     int j = center_j + dj, i = center_i + di;
                     if (!(j >= 0 && j < lr_w && i >= 0 && i < lr_h)) continue;
 
@@ -141,8 +142,9 @@ static void accumulate_ref(const Image& img, const CovField& covs,
             int center_i = (int)std::lround(lr_y);
 
             f32 val[3] = {0, 0, 0}, acc[3] = {0, 0, 0};
-            for (int di = -1; di <= 1; ++di) {
-                for (int dj = -1; dj <= 1; ++dj) {
+            int rad = std::max(1, cfg.merge_radius);
+            for (int di = -rad; di <= rad; ++di) {
+                for (int dj = -rad; dj <= rad; ++dj) {
                     int j = center_j + dj, i = center_i + di;
                     if (!(j >= 0 && j < lr_w && i >= 0 && i < lr_h)) continue;
 

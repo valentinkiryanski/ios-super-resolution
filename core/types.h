@@ -106,9 +106,10 @@ struct Config {
     // Alignment (coarse-to-fine handled internally).
     std::vector<int> bm_factors      = {1, 2, 4, 4};
     std::vector<int> bm_tile_sizes   = {16, 16, 16, 8};
-    std::vector<int> bm_search_radii = {1, 4, 4, 4};
+    std::vector<int> bm_search_radii = {2, 4, 4, 4};
     bool alignment_full_res = true;
     bool bm_l1_finest = false;
+    float bm_peak_threshold = 1.0f;
     int  ica_n_iter = 3;
 
     // Robustness.
@@ -130,6 +131,7 @@ struct Config {
     float k_shrink  = 2.0f;
     float aniso_detail_floor = 1.0f;
     float color_saturation = 1.0f;
+    int   merge_radius = 2;
 
     CFA cfa;
     float white_balance[3] = {1.f, 1.f, 1.f};
