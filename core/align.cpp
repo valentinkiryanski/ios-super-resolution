@@ -25,8 +25,10 @@ static FlowField block_match_level(const Image& ref, const Image& moving,
     int ny = std::max(1, ref.h / tile_size);
     int nx = std::max(1, ref.w / tile_size);
     FlowField flow(ny, nx);
+    int search_w = 2 * search_radius + 1;
 
     parallel_rows(ny, num_threads, [&](int ty) {
+        std::vector<f32> costs(use_l1 ? 0 : (size_t)search_w * search_w, 0.f);
         for (int tx = 0; tx < nx; ++tx) {
             f32 gx = init.nx > 0 ? init.dx(std::min(ty, init.ny - 1), std::min(tx, init.nx - 1)) : 0.f;
             f32 gy = init.nx > 0 ? init.dy(std::min(ty, init.ny - 1), std::min(tx, init.nx - 1)) : 0.f;
@@ -35,6 +37,7 @@ static FlowField block_match_level(const Image& ref, const Image& moving,
 
             int oy = ty * tile_size, ox = tx * tile_size;
             f32 best = 1e30f, bestdx = gx, bestdy = gy;
+            int best_sx = 0, best_sy = 0;
 
             for (int sdy = -search_radius; sdy <= search_radius; ++sdy) {
                 for (int sdx = -search_radius; sdx <= search_radius; ++sdx) {
@@ -51,8 +54,31 @@ static FlowField block_match_level(const Image& ref, const Image& moving,
                             cost += use_l1 ? std::fabs(d) : d * d;
                         }
                     }
-                    if (cost < best) { best = cost; bestdx = fdx; bestdy = fdy; }
+                    if (!use_l1)
+                        costs[(size_t)(sdy + search_radius) * search_w + (sdx + search_radius)] = cost;
+                    if (cost < best) {
+                        best = cost;
+                        bestdx = fdx;
+                        bestdy = fdy;
+                        best_sx = sdx;
+                        best_sy = sdy;
+                    }
                 }
+            }
+            if (!use_l1 && best_sx > -search_radius && best_sx < search_radius &&
+                best_sy > -search_radius && best_sy < search_radius) {
+                auto cost_at = [&](int sy, int sx) {
+                    return costs[(size_t)(sy + search_radius) * search_w + (sx + search_radius)];
+                };
+                f32 cx = cost_at(best_sy, best_sx);
+                f32 lx = cost_at(best_sy, best_sx - 1), rx = cost_at(best_sy, best_sx + 1);
+                f32 uy = cost_at(best_sy - 1, best_sx), dy = cost_at(best_sy + 1, best_sx);
+                f32 denx = lx - 2.f * cx + rx;
+                f32 deny = uy - 2.f * cx + dy;
+                if (std::fabs(denx) > 1e-8f)
+                    bestdx += clampf(0.5f * (lx - rx) / denx, -0.5f, 0.5f);
+                if (std::fabs(deny) > 1e-8f)
+                    bestdy += clampf(0.5f * (uy - dy) / deny, -0.5f, 0.5f);
             }
             flow.dx(ty, tx) = bestdx;
             flow.dy(ty, tx) = bestdy;
