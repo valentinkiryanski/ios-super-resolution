@@ -30,13 +30,15 @@ static FlowField block_match_level(const Image& ref, const Image& moving,
         for (int tx = 0; tx < nx; ++tx) {
             f32 gx = init.nx > 0 ? init.dx(std::min(ty, init.ny - 1), std::min(tx, init.nx - 1)) : 0.f;
             f32 gy = init.nx > 0 ? init.dy(std::min(ty, init.ny - 1), std::min(tx, init.nx - 1)) : 0.f;
+            f32 search_gx = std::round(gx);
+            f32 search_gy = std::round(gy);
 
             int oy = ty * tile_size, ox = tx * tile_size;
             f32 best = 1e30f, bestdx = gx, bestdy = gy;
 
             for (int sdy = -search_radius; sdy <= search_radius; ++sdy) {
                 for (int sdx = -search_radius; sdx <= search_radius; ++sdx) {
-                    f32 fdx = gx + sdx, fdy = gy + sdy;
+                    f32 fdx = search_gx + sdx, fdy = search_gy + sdy;
                     f32 cost = 0.f;
                     for (int i = 0; i < tile_size; ++i) {
                         int ry = oy + i;
