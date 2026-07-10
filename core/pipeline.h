@@ -16,7 +16,7 @@ using ProgressFn = std::function<void(const std::string&, float)>;
 struct FrameData {
     FlowField flow;
     CovField  covs;
-    Image     robustness; // grey resolution
+    Image     robustness; // raw resolution
 };
 
 // Runs the full Handheld MFSR pipeline on a burst of raw Bayer frames.

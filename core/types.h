@@ -107,6 +107,8 @@ struct Config {
     std::vector<int> bm_factors      = {1, 2, 4, 4};
     std::vector<int> bm_tile_sizes   = {16, 16, 16, 8};
     std::vector<int> bm_search_radii = {1, 4, 4, 4};
+    bool alignment_full_res = true;
+    bool bm_l1_finest = false;
     int  ica_n_iter = 3;
 
     // Robustness.

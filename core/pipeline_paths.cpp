@@ -192,7 +192,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
     const int nch = work.bayer_mode ? 3 : 1;
 
     report("Reference: grey + pyramid", 0.05f);
-    Image ref_grey = compute_grey_decimate(ref, work.bayer_mode);
+    Image ref_grey = compute_alignment_guide(ref, work);
     AlignmentRef align_ref = init_alignment(ref_grey, work, tile_size);
     RefStats ref_stats = init_robustness(ref, work);
     CovField ref_covs = estimate_kernels(ref, work);
@@ -215,7 +215,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
         Image comp = load_raw_frame(paths[k], work, false, ref_h, ref_w);
         if (comp.h <= 0) continue;
 
-        Image comp_grey = compute_grey_decimate(comp, work.bayer_mode);
+        Image comp_grey = compute_alignment_guide(comp, work);
         FlowField flow = align_frame(align_ref, comp_grey, work);
         Image rob = compute_robustness(comp, ref_stats, flow, tile_size, work);
         CovField covs = estimate_kernels(comp, work);
@@ -256,17 +256,16 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
     }
 
     std::vector<CachedCompFrame> cached;
-    std::vector<CachedCompMeta> cached_meta;
+    std::vector<int> cached_indices;
     const bool stream_comp_raw = (n - 1) > 4; // 6+ frames: stream; ≤5 uses fast preload
 
     if (stream_comp_raw) {
-        cached_meta.reserve(n - 1);
+        cached_indices.reserve(n - 1);
         for (int k = 1; k < n; ++k) {
-            CachedCompMeta meta;
-            if (load_cached_comp_meta(cache, k, meta))
-                cached_meta.push_back(std::move(meta));
+            if (fs::exists(cache / ("f" + std::to_string(k) + ".flow")))
+                cached_indices.push_back(k);
         }
-        if (cached_meta.empty()) {
+        if (cached_indices.empty()) {
             fs::remove_all(cache, ec);
             report("Error: could not load cached frames", 1.f);
             return Image();
@@ -315,7 +314,9 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
         Image num_band(bh, Ws, nch), den_band(bh, Ws, nch);
 
         if (stream_comp_raw) {
-            for (const CachedCompMeta& meta : cached_meta) {
+            for (int index : cached_indices) {
+                CachedCompMeta meta;
+                if (!load_cached_comp_meta(cache, index, meta)) continue;
                 Image comp;
                 if (!load_cached_comp_raw(cache, meta.index, comp)) continue;
                 merge_comp_band(comp, meta.flow, meta.covs, meta.rob, tile_size,
@@ -337,7 +338,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
 
     writer.close();
     cached.clear();
-    cached_meta.clear();
+    cached_indices.clear();
     ref = Image();
     ref_covs = CovField();
     fs::remove_all(cache, ec);

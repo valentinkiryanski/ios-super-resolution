@@ -17,6 +17,39 @@ Image compute_grey_decimate(const Image& raw, bool bayer_mode) {
     return grey;
 }
 
+Image compute_alignment_guide(const Image& raw, const Config& cfg) {
+    if (!cfg.bayer_mode || !cfg.alignment_full_res)
+        return compute_grey_decimate(raw, cfg.bayer_mode);
+
+    Image guide(raw.h, raw.w, 1);
+    auto sample_green = [&](int y, int x, f32& acc, f32& wsum) {
+        if (y < 0 || y >= raw.h || x < 0 || x >= raw.w) return;
+        if (cfg.cfa.p[y & 1][x & 1] != 1) return;
+        acc += raw.at(y, x) / std::max(cfg.white_balance[1], 1e-6f);
+        wsum += 1.f;
+    };
+
+    for (int y = 0; y < raw.h; ++y) {
+        for (int x = 0; x < raw.w; ++x) {
+            uint8_t c = cfg.cfa.p[y & 1][x & 1];
+            if (c == 1) {
+                guide.at(y, x) = raw.at(y, x) / std::max(cfg.white_balance[1], 1e-6f);
+                continue;
+            }
+
+            f32 acc = 0.f, wsum = 0.f;
+            sample_green(y - 1, x, acc, wsum);
+            sample_green(y + 1, x, acc, wsum);
+            sample_green(y, x - 1, acc, wsum);
+            sample_green(y, x + 1, acc, wsum);
+            guide.at(y, x) = (wsum > 0.f)
+                ? acc / wsum
+                : raw.at(y, x) / std::max(cfg.white_balance[c], 1e-6f);
+        }
+    }
+    return guide;
+}
+
 // 5-tap binomial kernel (1 4 6 4 1)/16, applied separably. Matches the
 // Gaussian pyramid downsampling used by the reference (cuda_downsample).
 static Image downsample_by(const Image& src, int factor) {

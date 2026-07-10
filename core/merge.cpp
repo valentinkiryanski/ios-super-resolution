@@ -3,6 +3,10 @@
 
 namespace hhsr {
 
+static inline int alignment_raw_scale(const Config& cfg) {
+    return (cfg.bayer_mode && !cfg.alignment_full_res) ? 2 : 1;
+}
+
 // Bilinearly interpolate the 2x2 covariance field at (kmap_i, kmap_j) and
 // return its inverse [ixx, ixy, iyy]. Returns false if degenerate.
 static inline bool interp_inv_cov(const CovField& covs, f32 kmap_i, f32 kmap_j,
@@ -24,7 +28,10 @@ static inline bool interp_inv_cov(const CovField& covs, f32 kmap_i, f32 kmap_j,
     };
     f32 xx = lerp2(0), xy = lerp2(1), yy = lerp2(3);
     f32 det = xx * yy - xy * xy;
-    if (det <= 1e-12f) return false;
+    if (std::fabs(det) <= 1e-10f) {
+        ixx = 1.f; ixy = 0.f; iyy = 1.f;
+        return true;
+    }
     f32 inv = 1.f / det;
     ixx =  inv * yy; ixy = -inv * xy; iyy = inv * xx;
     return true;
@@ -40,9 +47,7 @@ static void accumulate(const Image& img, const FlowField* flow, const CovField& 
     int nch = cfg.bayer_mode ? 3 : 1;
     bool iso = (cfg.kernel == KernelShape::Iso);
     f32 scale = cfg.scale;
-    // Alignment runs on grey images (half raw resolution for bayer). Flow tiles
-    // and flow displacements are in grey-pixel units, so convert to/from raw.
-    int up = cfg.bayer_mode ? 2 : 1;
+    int up = alignment_raw_scale(cfg);
 
     parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
         int hr_i = y0 + local_i;
@@ -52,19 +57,17 @@ static void accumulate(const Image& img, const FlowField* flow, const CovField& 
 
             f32 flowx = 0.f, flowy = 0.f;
             if (flow) {
-                // Index the flow tile in grey coordinates.
+                // Index the flow tile in the alignment guide coordinates.
                 int px = std::min((int)((lr_x / up) / tile_size), flow->nx - 1);
                 int py = std::min((int)((lr_y / up) / tile_size), flow->ny - 1);
-                // Grey-pixel displacement -> raw-pixel displacement.
                 flowx = flow->dx(py, px) * up;
                 flowy = flow->dy(py, px) * up;
             }
 
             f32 local_r = ref_rob;
             if (robustness) {
-                // Robustness is stored at grey resolution (raw / up).
-                int i_r = std::min((int)(lr_y / up), robustness->h - 1);
-                int j_r = std::min((int)(lr_x / up), robustness->w - 1);
+                int i_r = std::min((int)lr_y, robustness->h - 1);
+                int j_r = std::min((int)lr_x, robustness->w - 1);
                 local_r = robustness->at(i_r, j_r);
             }
 
@@ -112,6 +115,59 @@ static void accumulate(const Image& img, const FlowField* flow, const CovField& 
     });
 }
 
+static void accumulate_ref(const Image& img, const CovField& covs,
+                           Image& num, Image& den, int y0, const Config& cfg) {
+    int band_h = num.h, Ws = num.w;
+    int lr_h = img.h, lr_w = img.w;
+    int nch = cfg.bayer_mode ? 3 : 1;
+    bool iso = (cfg.kernel == KernelShape::Iso);
+    f32 scale = cfg.scale;
+
+    parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
+        int hr_i = y0 + local_i;
+        for (int hr_j = 0; hr_j < Ws; ++hr_j) {
+            f32 lr_x = (f32)hr_j / scale;
+            f32 lr_y = (f32)hr_i / scale;
+
+            f32 ixx = 0, ixy = 0, iyy = 0;
+            if (!iso) {
+                f32 kmap_j, kmap_i;
+                if (cfg.bayer_mode) { kmap_j = (lr_x - 0.5f) / 2.f; kmap_i = (lr_y - 0.5f) / 2.f; }
+                else                { kmap_j = lr_x;                kmap_i = lr_y; }
+                if (!interp_inv_cov(covs, kmap_i, kmap_j, ixx, ixy, iyy)) continue;
+            }
+
+            int center_j = (int)std::lround(lr_x);
+            int center_i = (int)std::lround(lr_y);
+
+            f32 val[3] = {0, 0, 0}, acc[3] = {0, 0, 0};
+            for (int di = -1; di <= 1; ++di) {
+                for (int dj = -1; dj <= 1; ++dj) {
+                    int j = center_j + dj, i = center_i + di;
+                    if (!(j >= 0 && j < lr_w && i >= 0 && i < lr_h)) continue;
+
+                    int channel = cfg.bayer_mode ? cfg.cfa.p[i & 1][j & 1] : 0;
+                    f32 c = img.at(i, j);
+
+                    f32 dist_x = j - lr_x, dist_y = i - lr_y;
+                    f32 z;
+                    if (iso) z = 2.f * (dist_x * dist_x + dist_y * dist_y);
+                    else     z = ixx * dist_x * dist_x + 2.f * ixy * dist_x * dist_y + iyy * dist_y * dist_y;
+                    z = std::max(0.f, z);
+                    f32 w = std::exp(-0.5f * z);
+
+                    val[channel] += w * c;
+                    acc[channel] += w;
+                }
+            }
+            for (int ch = 0; ch < nch; ++ch) {
+                num.at(local_i, hr_j, ch) += val[ch];
+                den.at(local_i, hr_j, ch) += acc[ch];
+            }
+        }
+    });
+}
+
 void merge_comp_band(const Image& comp_raw, const FlowField& flow, const CovField& covs,
                      const Image& robustness, int tile_size,
                      Image& num_band, Image& den_band, int y0, const Config& cfg) {
@@ -120,7 +176,7 @@ void merge_comp_band(const Image& comp_raw, const FlowField& flow, const CovFiel
 
 void merge_ref_band(const Image& ref_raw, const CovField& covs,
                     Image& num_band, Image& den_band, int y0, const Config& cfg) {
-    accumulate(ref_raw, nullptr, covs, nullptr, 1, num_band, den_band, y0, cfg, 1.f);
+    accumulate_ref(ref_raw, covs, num_band, den_band, y0, cfg);
 }
 
 void merge_comp(const Image& comp_raw, const FlowField& flow, const CovField& covs,

@@ -195,7 +195,7 @@ FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const 
         const Image& m = mov_pyr.levels[lvl];
         int ts = std::max(4, aref.tile_sizes[lvl]);
         int radius = (lvl < (int)cfg.bm_search_radii.size()) ? cfg.bm_search_radii[lvl] : 2;
-        bool use_l1 = (lvl == 0); // reference uses L1 at the finest scale
+        bool use_l1 = cfg.bm_l1_finest && (lvl == 0);
 
         int ny = std::max(1, r.h / ts);
         int nx = std::max(1, r.w / ts);
