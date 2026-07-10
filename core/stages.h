@@ -19,6 +19,10 @@ Pyramid build_pyramid(const Image& grey, const std::vector<int>& factors);
 
 // Central-difference gradients of a grey image -> [h-? , w-?, 2] packed image.
 Image compute_gradients(const Image& grey);
+Image pad_grey_circular(const Image& grey, int tile_size);
+void compute_gradients_sobel_same(const Image& grey, Image& gradx, Image& grady);
+TileHessian compute_tile_hessian(const Image& gradx, const Image& grady,
+                                 int tile_size, int num_threads = 0);
 
 // Separable Gaussian blur (used for robustness guide + optional smoothing).
 Image gaussian_blur(const Image& src, float sigma);
@@ -26,6 +30,16 @@ Image gaussian_blur(const Image& src, float sigma);
 // ---- align.cpp ----------------------------------------------------------
 // Full Alg. 2 registration: multi-scale block matching + ICA refinement.
 // Returns per-tile flow at the finest tile grid (tile_size = tile_sizes[0]).
+struct AlignmentRef {
+    Pyramid pyramid;
+    std::vector<Image> gradx_levels;
+    std::vector<Image> grady_levels;
+    std::vector<TileHessian> hessians;
+    int tile_size = 16;
+};
+
+AlignmentRef init_alignment(const Image& ref_grey, const Config& cfg, int tile_size);
+FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const Config& cfg);
 FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
                 const Image& moving_grey, const Config& cfg,
                 int tile_size);

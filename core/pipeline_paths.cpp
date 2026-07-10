@@ -193,7 +193,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
 
     report("Reference: grey + pyramid", 0.05f);
     Image ref_grey = compute_grey_decimate(ref, work.bayer_mode);
-    Pyramid ref_pyr = build_pyramid(ref_grey, work.bm_factors);
+    AlignmentRef align_ref = init_alignment(ref_grey, work, tile_size);
     RefStats ref_stats = init_robustness(ref, work);
     CovField ref_covs = estimate_kernels(ref, work);
 
@@ -216,7 +216,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
         if (comp.h <= 0) continue;
 
         Image comp_grey = compute_grey_decimate(comp, work.bayer_mode);
-        FlowField flow = align(ref_pyr, ref_grey, comp_grey, work, tile_size);
+        FlowField flow = align_frame(align_ref, comp_grey, work);
         Image rob = compute_robustness(comp, ref_stats, flow, tile_size, work);
         CovField covs = estimate_kernels(comp, work);
 
@@ -244,7 +244,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
 
     // Release reference-side helpers not needed during merge.
     ref_grey = Image();
-    ref_pyr = Pyramid();
+    align_ref = AlignmentRef();
     ref_stats = RefStats();
 
     report("Loading frames for merge", 0.44f);

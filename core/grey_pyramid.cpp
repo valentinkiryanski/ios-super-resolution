@@ -65,6 +65,64 @@ Image compute_gradients(const Image& grey) {
     return grad;
 }
 
+Image pad_grey_circular(const Image& grey, int tile_size) {
+    int pad_h = (tile_size - grey.h % tile_size) % tile_size;
+    int pad_w = (tile_size - grey.w % tile_size) % tile_size;
+    if (pad_h == 0 && pad_w == 0) return grey;
+    Image out(grey.h + pad_h, grey.w + pad_w, 1);
+    for (int y = 0; y < out.h; ++y) {
+        for (int x = 0; x < out.w; ++x)
+            out.at(y, x) = grey.at(y % grey.h, x % grey.w);
+    }
+    return out;
+}
+
+void compute_gradients_sobel_same(const Image& grey, Image& gradx, Image& grady) {
+    gradx = Image(grey.h, grey.w, 1);
+    grady = Image(grey.h, grey.w, 1);
+    auto sample = [&](int y, int x) {
+        y = (int)clampf((f32)y, 0.f, (f32)(grey.h - 1));
+        x = (int)clampf((f32)x, 0.f, (f32)(grey.w - 1));
+        return grey.at(y, x);
+    };
+    for (int y = 0; y < grey.h; ++y) {
+        for (int x = 0; x < grey.w; ++x) {
+            gradx.at(y, x) = -sample(y, x - 1) + sample(y, x + 1);
+            grady.at(y, x) = -sample(y - 1, x) + sample(y + 1, x);
+        }
+    }
+}
+
+TileHessian compute_tile_hessian(const Image& gradx, const Image& grady,
+                                 int tile_size, int num_threads) {
+    int ny = std::max(1, gradx.h / tile_size);
+    int nx = std::max(1, gradx.w / tile_size);
+    TileHessian hess(ny, nx);
+    parallel_rows(ny, num_threads, [&](int ty) {
+        for (int tx = 0; tx < nx; ++tx) {
+            f32 h00 = 0.f, h01 = 0.f, h11 = 0.f;
+            int oy = ty * tile_size, ox = tx * tile_size;
+            for (int i = 0; i < tile_size; ++i) {
+                int y = oy + i;
+                if (y >= gradx.h) break;
+                for (int j = 0; j < tile_size; ++j) {
+                    int x = ox + j;
+                    if (x >= gradx.w) break;
+                    f32 gx = gradx.at(y, x);
+                    f32 gy = grady.at(y, x);
+                    h00 += gx * gx;
+                    h01 += gx * gy;
+                    h11 += gy * gy;
+                }
+            }
+            hess.v00(ty, tx) = h00;
+            hess.v01(ty, tx) = h01;
+            hess.v11(ty, tx) = h11;
+        }
+    });
+    return hess;
+}
+
 Image gaussian_blur(const Image& src, float sigma) {
     if (sigma <= 0.f) return src;
     int radius = std::max(1, (int)std::ceil(3.f * sigma));

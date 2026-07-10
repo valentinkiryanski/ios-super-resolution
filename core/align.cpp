@@ -76,41 +76,31 @@ static FlowField upscale_flow(const FlowField& in, int ny, int nx, f32 mul) {
     return out;
 }
 
-// Inverse-compositional Lucas-Kanade (ICA) refinement at the finest level.
-// Solves a per-tile 2x2 system from the reference gradients (Alg. 3).
-static void ica_refine(const Image& ref, const Image& grad, const Image& moving,
+// Inverse-compositional Lucas-Kanade (ICA) refinement.
+// Uses cached reference Sobel gradients and per-tile Hessians.
+static void ica_refine(const Image& ref, const Image& gradx, const Image& grady,
+                       const TileHessian& hess, const Image& moving,
                        FlowField& flow, int tile_size, int n_iter, int num_threads) {
     int ny = flow.ny, nx = flow.nx;
     parallel_rows(ny, num_threads, [&](int ty) {
         for (int tx = 0; tx < nx; ++tx) {
             int oy = ty * tile_size, ox = tx * tile_size;
 
-            // Hessian H = sum(J^T J) over the tile (constant across iterations).
-            f32 h00 = 0, h01 = 0, h11 = 0;
-            for (int i = 0; i < tile_size; ++i) {
-                int gy = oy + i;
-                if (gy >= grad.h) break;
-                for (int j = 0; j < tile_size; ++j) {
-                    int gx = ox + j;
-                    if (gx >= grad.w) break;
-                    f32 dx = grad.at(gy, gx, 0), dy = grad.at(gy, gx, 1);
-                    h00 += dx * dx; h01 += dx * dy; h11 += dy * dy;
-                }
-            }
             f32 ixx, ixy, iyy;
-            if (!invert_sym_2x2(h00, h01, h11, ixx, ixy, iyy)) continue;
+            if (!invert_sym_2x2(hess.v00(ty, tx), hess.v01(ty, tx), hess.v11(ty, tx),
+                                 ixx, ixy, iyy)) continue;
 
             f32 fx = flow.dx(ty, tx), fy = flow.dy(ty, tx);
             for (int it = 0; it < n_iter; ++it) {
                 f32 b0 = 0, b1 = 0;
                 for (int i = 0; i < tile_size; ++i) {
-                    int gy = oy + i;
-                    if (gy >= grad.h) break;
+                    int y = oy + i;
+                    if (y >= gradx.h) break;
                     for (int j = 0; j < tile_size; ++j) {
-                        int gx = ox + j;
-                        if (gx >= grad.w) break;
-                        f32 dxg = grad.at(gy, gx, 0), dyg = grad.at(gy, gx, 1);
-                        f32 diff = sample(moving, gy + fy, gx + fx) - ref.at(gy, gx);
+                        int x = ox + j;
+                        if (x >= gradx.w) break;
+                        f32 dxg = gradx.at(y, x), dyg = grady.at(y, x);
+                        f32 diff = sample(moving, y + fy, x + fx) - ref.at(y, x);
                         b0 += dxg * diff; b1 += dyg * diff;
                     }
                 }
@@ -125,23 +115,48 @@ static void ica_refine(const Image& ref, const Image& grad, const Image& moving,
     });
 }
 
-static FlowField refine_level_ica(const Image& ref, const Image& moving, FlowField flow,
+static FlowField refine_level_ica(const Image& ref, const Image& moving,
+                                  const Image& gradx, const Image& grady,
+                                  const TileHessian& hess, FlowField flow,
                                   int tile_size, int n_iter, int num_threads) {
-    Image grad = compute_gradients(ref);
-    ica_refine(ref, grad, moving, flow, tile_size, n_iter, num_threads);
+    ica_refine(ref, gradx, grady, hess, moving, flow, tile_size, n_iter, num_threads);
     return flow;
 }
 
-FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
-                const Image& moving_grey, const Config& cfg, int tile_size) {
-    Pyramid mov_pyr = build_pyramid(moving_grey, cfg.bm_factors);
+AlignmentRef init_alignment(const Image& ref_grey, const Config& cfg, int tile_size) {
+    AlignmentRef aref;
+    aref.tile_size = tile_size;
+    Image ref_padded = pad_grey_circular(ref_grey, tile_size);
+    aref.pyramid = build_pyramid(ref_padded, cfg.bm_factors);
 
-    int nlev = (int)ref_pyr.levels.size();
+    int nlev = (int)aref.pyramid.levels.size();
+    aref.gradx_levels.resize(nlev);
+    aref.grady_levels.resize(nlev);
+    aref.hessians.resize(nlev);
+    for (int lvl = 0; lvl < nlev; ++lvl) {
+        aref.pyramid.levels[lvl] = pad_grey_circular(aref.pyramid.levels[lvl], tile_size);
+        compute_gradients_sobel_same(aref.pyramid.levels[lvl],
+                                     aref.gradx_levels[lvl], aref.grady_levels[lvl]);
+        aref.hessians[lvl] = compute_tile_hessian(aref.gradx_levels[lvl],
+                                                  aref.grady_levels[lvl],
+                                                  tile_size, cfg.num_threads);
+    }
+    return aref;
+}
+
+FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const Config& cfg) {
+    int tile_size = aref.tile_size;
+    Image moving_padded = pad_grey_circular(moving_grey, tile_size);
+    Pyramid mov_pyr = build_pyramid(moving_padded, cfg.bm_factors);
+    int nlev = (int)aref.pyramid.levels.size();
+    for (int lvl = 0; lvl < nlev; ++lvl)
+        mov_pyr.levels[lvl] = pad_grey_circular(mov_pyr.levels[lvl], tile_size);
+
     FlowField flow; // empty => zero init at coarsest level
 
     // Coarse (last) -> fine (first).
     for (int lvl = nlev - 1; lvl >= 0; --lvl) {
-        const Image& r = ref_pyr.levels[lvl];
+        const Image& r = aref.pyramid.levels[lvl];
         const Image& m = mov_pyr.levels[lvl];
         int ts = std::max(4, tile_size); // tile size in this level's pixels
         int radius = (lvl < (int)cfg.bm_search_radii.size()) ? cfg.bm_search_radii[lvl] : 2;
@@ -153,12 +168,20 @@ FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
         FlowField init = (flow.nx == 0) ? FlowField(ny, nx)
                                         : upscale_flow(flow, ny, nx,
                                               lvl + 1 < nlev
-                                                  ? (f32)ref_pyr.abs_factors[lvl + 1] / ref_pyr.abs_factors[lvl]
+                                                  ? (f32)aref.pyramid.abs_factors[lvl + 1] / aref.pyramid.abs_factors[lvl]
                                                   : 1.f);
         flow = block_match_level(r, m, ts, radius, init, use_l1, cfg.num_threads);
-        flow = refine_level_ica(r, m, flow, ts, cfg.ica_n_iter, cfg.num_threads);
+        flow = refine_level_ica(r, m, aref.gradx_levels[lvl], aref.grady_levels[lvl],
+                                aref.hessians[lvl], flow, ts, cfg.ica_n_iter, cfg.num_threads);
     }
     return flow;
+}
+
+FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
+                const Image& moving_grey, const Config& cfg, int tile_size) {
+    (void)ref_pyr;
+    AlignmentRef aref = init_alignment(ref_grey, cfg, tile_size);
+    return align_frame(aref, moving_grey, cfg);
 }
 
 } // namespace hhsr
