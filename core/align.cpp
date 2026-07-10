@@ -123,6 +123,13 @@ static void ica_refine(const Image& ref, const Image& grad, const Image& moving,
     });
 }
 
+static FlowField refine_level_ica(const Image& ref, const Image& moving, FlowField flow,
+                                  int tile_size, int n_iter, int num_threads) {
+    Image grad = compute_gradients(ref);
+    ica_refine(ref, grad, moving, flow, tile_size, n_iter, num_threads);
+    return flow;
+}
+
 FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
                 const Image& moving_grey, const Config& cfg, int tile_size) {
     Pyramid mov_pyr = build_pyramid(moving_grey, cfg.bm_factors);
@@ -147,11 +154,8 @@ FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
                                                   ? (f32)ref_pyr.abs_factors[lvl + 1] / ref_pyr.abs_factors[lvl]
                                                   : 1.f);
         flow = block_match_level(r, m, ts, radius, init, use_l1, cfg.num_threads);
+        flow = refine_level_ica(r, m, flow, ts, cfg.ica_n_iter, cfg.num_threads);
     }
-
-    // ICA refinement on the finest grey image.
-    Image grad = compute_gradients(ref_grey);
-    ica_refine(ref_grey, grad, moving_grey, flow, tile_size, cfg.ica_n_iter, cfg.num_threads);
     return flow;
 }
 
