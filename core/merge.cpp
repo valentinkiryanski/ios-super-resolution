@@ -167,7 +167,7 @@ static void accumulate_ref(const Image& img, const CovField& covs,
             // Fetch accumulated robustness if available (matches Python's merge.py)
             f32 local_acc_r = 0.f;
             f32 additional_denoise_power = 1.f;
-            f32 rad = std::max(1.f, cfg.merge_radius);
+            f32 rad = std::max(1.f, (f32)cfg.merge_radius);
             
             if (robustness_denoise) {
                 int iy = std::min((int)std::round(lr_y), acc_robustness->h - 1);

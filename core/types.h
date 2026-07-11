@@ -136,6 +136,7 @@ struct Config {
     float aniso_detail_floor = 1.0f;
     float color_saturation = 1.0f;
     int   merge_radius = 2;
+    float max_frame_count = 5.f;
 
     CFA cfa;
     float white_balance[3] = {1.f, 1.f, 1.f};
