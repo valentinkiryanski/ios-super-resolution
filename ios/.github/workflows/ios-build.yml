@@ -1,0 +1,78 @@
+name: iOS unsigned build
+
+# Builds an UNSIGNED .ipa on a free GitHub-hosted macOS runner. Download it from
+# the run's Artifacts, then sign+install with your free Apple ID via
+# AltStore / Sideloadly (no $99 account needed for personal use).
+#
+# This assumes the repository root IS this iOS project (project.yml at the root).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: macos-15
+    env:
+      # Avoid the Homebrew auto-update + "tap trust" check that fails on the
+      # runner's pre-installed aws/tap (exit code 74).
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_REQUIRE_TAP_TRUST: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode (must read XcodeGen's project format 77)
+        run: |
+          echo "Installed Xcodes:"; ls -d /Applications/Xcode*.app
+          XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$XC" ]; then XC=$(ls -d /Applications/Xcode*.app | sort -V | tail -1); fi
+          echo "Selecting: $XC"
+          sudo xcode-select -s "$XC/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install XcodeGen (prebuilt binary, no Homebrew)
+        run: |
+          set -e
+          curl -fsSL -o xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+          unzip -q xcodegen.zip
+          chmod +x xcodegen/bin/xcodegen
+          echo "XCODEGEN=$PWD/xcodegen/bin/xcodegen" >> "$GITHUB_ENV"
+          "$PWD/xcodegen/bin/xcodegen" --version
+
+      - name: Vendor LibRaw
+        run: bash scripts/fetch_libraw.sh
+
+      - name: Generate Xcode project
+        run: $XCODEGEN generate --spec project.yml
+
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project HandheldSRCamera.xcodeproj \
+            -scheme HandheldSRCamera \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            clean build
+
+      - name: Package unsigned .ipa
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/HandheldSRCamera.app"
+          if [ ! -d "$APP_PATH" ]; then echo "App not found at $APP_PATH"; exit 1; fi
+          rm -rf Payload && mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qr HandheldSRCamera-unsigned.ipa Payload
+          echo "Built HandheldSRCamera-unsigned.ipa"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HandheldSRCamera-unsigned-ipa
+          path: HandheldSRCamera-unsigned.ipa
+          if-no-files-found: error
