@@ -103,6 +103,10 @@ struct Config {
     float alpha = 1.80710882e-4f;
     float beta  = 3.1937599182e-6f;
 
+    // Monte Carlo noise model curves
+    std::vector<float> std_curve;  // Standard deviation curve for noise model
+    std::vector<float> diff_curve; // Difference curve for noise model
+
     // Alignment (coarse-to-fine handled internally).
     std::vector<int> bm_factors      = {1, 2, 4, 4};
     std::vector<int> bm_tile_sizes   = {16, 16, 16, 8};
