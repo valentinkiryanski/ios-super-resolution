@@ -1,15 +1,41 @@
-# Generated Xcode project (created by `xcodegen generate` in CI)
-*.xcodeproj
-
-# LibRaw is fetched by scripts/fetch_libraw.sh (in CI); don't commit it
-vendor/
-
 # Build outputs
+desktop/build/
 build/
-Payload/
-*.ipa
-DerivedData/
+out/
+*.obj
+*.o
+*.lib
+*.a
+*.exe
+*.pdb
+*.ilk
+*.exp
 
-# macOS / Xcode noise
-.DS_Store
-xcuserdata/
+# CMake
+CMakeCache.txt
+CMakeFiles/
+_deps/
+
+# Android
+android/.gradle/
+android/build/
+android/app/build/
+android/.idea/
+android/local.properties
+*.apk
+*.aab
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Generated / large image outputs
+*.dng
+*.tiff
+*.tif
+
+# Editor
+.vscode/
+.idea/

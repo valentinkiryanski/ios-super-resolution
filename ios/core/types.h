@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 //
 // Core data types for the Handheld Multi-Frame Super-Resolution port.
 //
@@ -51,6 +51,27 @@ struct FlowField {
     inline f32 dy(int ty, int tx) const { return flow[((size_t)ty * nx + tx) * 2 + 1]; }
 };
 
+// Per-tile symmetric 2x2 Hessian accumulated from Sobel gradients.
+struct TileHessian {
+    int ny = 0;
+    int nx = 0;
+    std::vector<f32> a00, a01, a11;
+
+    TileHessian() = default;
+    TileHessian(int ny_, int nx_)
+        : ny(ny_), nx(nx_),
+          a00((size_t)ny_ * nx_, 0.f),
+          a01((size_t)ny_ * nx_, 0.f),
+          a11((size_t)ny_ * nx_, 0.f) {}
+
+    inline f32& v00(int ty, int tx) { return a00[(size_t)ty * nx + tx]; }
+    inline f32& v01(int ty, int tx) { return a01[(size_t)ty * nx + tx]; }
+    inline f32& v11(int ty, int tx) { return a11[(size_t)ty * nx + tx]; }
+    inline f32 v00(int ty, int tx) const { return a00[(size_t)ty * nx + tx]; }
+    inline f32 v01(int ty, int tx) const { return a01[(size_t)ty * nx + tx]; }
+    inline f32 v11(int ty, int tx) const { return a11[(size_t)ty * nx + tx]; }
+};
+
 // Per-grey-pixel 2x2 covariance field (steerable kernels): [h, w, 4] = xx,xy,yx,yy.
 struct CovField {
     int h = 0;
@@ -82,11 +103,21 @@ struct Config {
     // Noise model: sigma^2 = alpha * I + beta   (already scaled for ISO).
     float alpha = 1.80710882e-4f;
     float beta  = 3.1937599182e-6f;
+    // Monte-Carlo std/diff curves (fast_monte_carlo.py), indexed by round(1000*brightness).
+    std::vector<f32> noise_std_curve;
+    std::vector<f32> noise_diff_curve;
+    bool noise_curves_ready = false;
 
-    // Alignment (coarse-to-fine handled internally).
+    // Alignment grey: Python uses FFT lowpass (desktop). Full-res FFT needs ~200 MB
+    // scratch on 12 MP and jetsams iPhone — default to separable binomial lowpass.
+    // FFT lowpass for alignment grey. Safe by default: applied at half-res
+    // (decimated), so spectrum is only ~24 MB for a 12 MP image.
+    bool align_fft_grey = true;
     std::vector<int> bm_factors      = {1, 2, 4, 4};
     std::vector<int> bm_tile_sizes   = {16, 16, 16, 8};
     std::vector<int> bm_search_radii = {1, 4, 4, 4};
+    // Indexed coarse-to-fine (matches alignment.py zip order).
+    std::vector<std::string> bm_metrics = {"L1", "L2", "L2", "L2"};
     int  ica_n_iter = 3;
 
     // Robustness.
@@ -100,14 +131,19 @@ struct Config {
     KernelShape  kernel = KernelShape::Steerable;
     SelectionLaw selection = SelectionLaw::Linear;
     bool  snr_auto_tune = true;
-    float k_detail  = 0.42f;
+    float k_detail  = 0.25f;
     float k_denoise = 3.5f;
     float D_th      = 0.005f;
     float D_tr      = 0.014f;
     float k_stretch = 4.0f;
     float k_shrink  = 2.0f;
-    float aniso_detail_floor = 1.65f;
     float color_saturation = 1.0f;
+
+    // accumulated_robustness_denoiser (merge.py accumulate_ref) — disabled by default.
+    bool  acc_rob_enabled = false;
+    int   acc_rob_rad_max = 2;
+    float acc_rob_max_multiplier = 8.f;
+    int   acc_rob_max_frame_count = 2;
 
     CFA cfa;
     float white_balance[3] = {1.f, 1.f, 1.f};
@@ -123,7 +159,7 @@ struct Config {
     std::string camera_model;
 
     int num_threads = 0;      // 0 => hardware_concurrency
-    bool use_gpu = false;     // opt-in Vulkan compute merge (experimental)
+    bool use_metal = false;   // Metal compute backend (falls back to CPU when false)
 };
 
 inline f32 clampf(f32 v, f32 lo, f32 hi) { return v < lo ? lo : (v > hi ? hi : v); }

@@ -1,7 +1,8 @@
-#include "pipeline.h"
+﻿#include "pipeline.h"
 #include "stages.h"
 #include "dng_writer.h"
 #include <vector>
+#include <thread>
 
 #ifdef HHSR_USE_VULKAN
 #include "gpu/gpu_merge.h"
@@ -20,12 +21,19 @@ Image process_burst(const std::vector<Image>& burst, const Config& cfg,
     auto report = [&](const std::string& s, float f) { if (progress) progress(s, f); };
 
     // --- Reference-frame precomputation (Alg. 1 setup) ---
-    report("Reference: grey + pyramid", 0.02f);
-    Image ref_grey = compute_grey_decimate(ref, cfg.bayer_mode);
-    Pyramid ref_pyr = build_pyramid(ref_grey, cfg.bm_factors);
+    report("Reference: align grey", 0.02f);
+    Image ref_grey = compute_grey_align(ref, cfg.bayer_mode, cfg.num_threads, cfg.align_fft_grey);
+    AlignmentRef align_ref = init_alignment(ref_grey, cfg);
+    // compute_grey_align always decimates first → half-res grey for bayer.
+    align_ref.full_res_grey = false;
 
     report("Reference: local stats", 0.05f);
-    RefStats ref_stats = init_robustness(ref, cfg);
+    RefStats ref_stats;
+    CovField ref_covs;
+    std::thread rob_thread([&]() { ref_stats = init_robustness(ref, cfg); });
+    std::thread ker_thread([&]() { ref_covs = estimate_kernels(ref, cfg); });
+    rob_thread.join();
+    ker_thread.join();
 
     int Hs = (int)std::lround(cfg.scale * ref.h);
     int Ws = (int)std::lround(cfg.scale * ref.w);
@@ -37,9 +45,9 @@ Image process_burst(const std::vector<Image>& burst, const Config& cfg,
         float base = 0.05f + 0.85f * (float)(k - 1) / std::max(1, n - 1);
         report("Frame " + std::to_string(k + 1) + ": align", base);
         const Image& comp = burst[k];
-        Image comp_grey = compute_grey_decimate(comp, cfg.bayer_mode);
+        Image comp_grey = compute_grey_align(comp, cfg.bayer_mode, cfg.num_threads, cfg.align_fft_grey);
 
-        FlowField flow = align(ref_pyr, ref_grey, comp_grey, cfg, tile_size);
+        FlowField flow = align_frame(align_ref, comp_grey, cfg);
         Image rob = compute_robustness(comp, ref_stats, flow, tile_size, cfg);
         CovField covs = estimate_kernels(comp, cfg);
         merge_comp(comp, flow, covs, rob, tile_size, num, den, cfg);
@@ -47,7 +55,6 @@ Image process_burst(const std::vector<Image>& burst, const Config& cfg,
 
     // --- Merge the reference frame itself (Alg. 11) ---
     report("Reference: merge", 0.92f);
-    CovField ref_covs = estimate_kernels(ref, cfg);
     merge_ref(ref, ref_covs, num, den, cfg);
 
     // --- Normalize num/den (and apply white balance for bayer) ---
@@ -78,20 +85,27 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
     auto report = [&](const std::string& s, float f) { if (progress) progress(s, f); };
 
     // --- Reference precomputation ---
-    report("Reference: grey + pyramid", 0.02f);
-    Image ref_grey = compute_grey_decimate(ref, cfg.bayer_mode);
-    Pyramid ref_pyr = build_pyramid(ref_grey, cfg.bm_factors);
-    RefStats ref_stats = init_robustness(ref, cfg);
-    CovField ref_covs = estimate_kernels(ref, cfg);
+    report("Reference: align grey", 0.02f);
+    Image ref_grey = compute_grey_align(ref, cfg.bayer_mode, cfg.num_threads, cfg.align_fft_grey);
+    report("Reference: alignment prep", 0.03f);
+    AlignmentRef align_ref = init_alignment(ref_grey, cfg);
+    align_ref.full_res_grey = false;
+    report("Reference: robustness + kernels", 0.04f);
+    RefStats ref_stats;
+    CovField ref_covs;
+    std::thread rob_thread([&]() { ref_stats = init_robustness(ref, cfg); });
+    std::thread ker_thread([&]() { ref_covs = estimate_kernels(ref, cfg); });
+    rob_thread.join();
+    ker_thread.join();
 
     // --- Precompute per comparison frame (align + robustness + kernels) ---
     std::vector<FrameData> frames(n - 1);
     for (int k = 1; k < n; ++k) {
         report("Frame " + std::to_string(k + 1) + ": analyze",
                0.03f + 0.50f * (float)(k - 1) / std::max(1, n - 1));
-        Image comp_grey = compute_grey_decimate(burst[k], cfg.bayer_mode);
+        Image comp_grey = compute_grey_align(burst[k], cfg.bayer_mode, cfg.num_threads, cfg.align_fft_grey);
         FrameData& fd = frames[k - 1];
-        fd.flow = align(ref_pyr, ref_grey, comp_grey, cfg, tile_size);
+        fd.flow = align_frame(align_ref, comp_grey, cfg);
         fd.robustness = compute_robustness(burst[k], ref_stats, fd.flow, tile_size, cfg);
         fd.covs = estimate_kernels(burst[k], cfg);
     }
@@ -103,7 +117,7 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
     bool gpu_active = false;
 #ifdef HHSR_USE_VULKAN
     GpuMerger gpu;
-    if (cfg.use_gpu && gpu.init() && gpu.upload_frames(burst, frames, ref_covs, cfg)) {
+    if (cfg.use_metal && gpu.init() && gpu.upload_frames(burst, frames, ref_covs, cfg)) {
         gpu_active = true;
         report("GPU merge enabled", 0.54f);
     }
