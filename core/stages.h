@@ -12,6 +12,8 @@ namespace hhsr {
 // Bayer -> grey by averaging each 2x2 quad (the "decimate" method). Output is
 // half-resolution in each axis. For grey_mode the input is returned as-is.
 Image compute_grey_decimate(const Image& raw, bool bayer_mode);
+// Full-resolution low-pass grey used for alignment to reduce Bayer zippering.
+Image compute_grey_align(const Image& raw, bool bayer_mode, int num_threads);
 
 // Coarse-to-fine Gaussian pyramid. levels[0] is the finest (== input).
 struct Pyramid { std::vector<Image> levels; std::vector<int> abs_factors; };

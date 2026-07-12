@@ -88,6 +88,8 @@ struct Config {
     std::vector<int> bm_tile_sizes   = {16, 16, 16, 8};
     std::vector<int> bm_search_radii = {1, 4, 4, 4};
     int  ica_n_iter = 3;
+    // Align on full-resolution low-pass grey (recommended for Bayer).
+    bool align_full_res = true;
 
     // Robustness.
     bool  robustness_enabled = true;

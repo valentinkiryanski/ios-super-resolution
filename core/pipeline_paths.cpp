@@ -192,7 +192,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
     const int nch = work.bayer_mode ? 3 : 1;
 
     report("Reference: grey + pyramid", 0.05f);
-    Image ref_grey = compute_grey_decimate(ref, work.bayer_mode);
+    Image ref_grey = compute_grey_align(ref, work.bayer_mode, work.num_threads);
     Pyramid ref_pyr = build_pyramid(ref_grey, work.bm_factors);
     RefStats ref_stats = init_robustness(ref, work);
     CovField ref_covs = estimate_kernels(ref, work);
@@ -215,7 +215,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
         Image comp = load_raw_frame(paths[k], work, false, ref_h, ref_w);
         if (comp.h <= 0) continue;
 
-        Image comp_grey = compute_grey_decimate(comp, work.bayer_mode);
+        Image comp_grey = compute_grey_align(comp, work.bayer_mode, work.num_threads);
         FlowField flow = align(ref_pyr, ref_grey, comp_grey, work, tile_size);
         Image rob = compute_robustness(comp, ref_stats, flow, tile_size, work);
         CovField covs = estimate_kernels(comp, work);

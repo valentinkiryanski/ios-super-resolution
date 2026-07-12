@@ -1,4 +1,4 @@
-#include "stages.h"
+﻿#include "stages.h"
 #include "parallel.h"
 
 namespace hhsr {
@@ -112,9 +112,9 @@ static void accumulate(const Image& img, const FlowField* flow, const CovField& 
     int nch = cfg.bayer_mode ? 3 : 1;
     bool iso = (cfg.kernel == KernelShape::Iso);
     f32 scale = cfg.scale;
-    // Alignment runs on grey images (half raw resolution for bayer). Flow tiles
-    // and flow displacements are in grey-pixel units, so convert to/from raw.
-    int up = cfg.bayer_mode ? 2 : 1;
+    // Flow coordinates are in alignment-grey pixels. For Bayer we can align
+    // either on half-res (flow_up=2 raw px/flow px) or full-res (flow_up=1).
+    const int flow_up = (cfg.bayer_mode && cfg.align_full_res) ? 1 : (cfg.bayer_mode ? 2 : 1);
 
     parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
         int hr_i = y0 + local_i;
@@ -128,19 +128,23 @@ static void accumulate(const Image& img, const FlowField* flow, const CovField& 
                 // Sample flow in tile coordinates (grey space). Blend only when
                 // neighboring flows are consistent to reduce visible tile seams
                 // while preserving hard motion boundaries.
-                f32 gx = (lr_x / up) / tile_size;
-                f32 gy = (lr_y / up) / tile_size;
+                f32 gx = (lr_x / flow_up) / tile_size;
+                f32 gy = (lr_y / flow_up) / tile_size;
                 f32 fdx = 0.f, fdy = 0.f;
                 sample_flow_edge_aware(*flow, gy, gx, cfg.r_Mt, fdx, fdy, flow_consistency);
                 // Grey-pixel displacement -> raw-pixel displacement.
-                flowx = fdx * up;
-                flowy = fdy * up;
+                flowx = fdx * flow_up;
+                flowy = fdy * flow_up;
             }
 
             f32 local_r = ref_rob;
             if (robustness) {
-                // Robustness is stored at grey resolution (raw / up).
-                local_r = sample_scalar_bilinear(*robustness, lr_y / up, lr_x / up);
+                // Robustness can be stored at grey (raw/2) or raw resolution.
+                int rob_up = 1;
+                if (robustness->h > 0 && robustness->w > 0) {
+                    rob_up = std::max(1, lr_h / std::max(1, robustness->h));
+                }
+                local_r = sample_scalar_bilinear(*robustness, lr_y / rob_up, lr_x / rob_up);
             }
             local_r *= flow_consistency;
             if (local_r <= 1e-4f) continue;

@@ -17,6 +17,40 @@ Image compute_grey_decimate(const Image& raw, bool bayer_mode) {
     return grey;
 }
 
+// Separable [1,2,1]/4 blur, two passes. Low-cost low-pass before alignment.
+static void binomial_blur_separable(Image& img, int num_threads) {
+    const int h = img.h, w = img.w;
+    Image tmp(h, w, 1);
+    auto pass = [&](Image& dst, const Image& src) {
+        parallel_rows(h, num_threads, [&](int y) {
+            for (int x = 0; x < w; ++x) {
+                f32 l = src.at(y, std::max(0, x - 1));
+                f32 c = src.at(y, x);
+                f32 r = src.at(y, std::min(w - 1, x + 1));
+                dst.at(y, x) = 0.25f * l + 0.5f * c + 0.25f * r;
+            }
+        });
+        parallel_rows(h, num_threads, [&](int y) {
+            for (int x = 0; x < w; ++x) {
+                f32 u = dst.at(std::max(0, y - 1), x);
+                f32 c = dst.at(y, x);
+                f32 d = dst.at(std::min(h - 1, y + 1), x);
+                img.at(y, x) = 0.25f * u + 0.5f * c + 0.25f * d;
+            }
+        });
+    };
+    pass(tmp, img);
+    pass(tmp, img);
+}
+
+Image compute_grey_align(const Image& raw, bool bayer_mode, int num_threads) {
+    if (!bayer_mode) return raw;
+    Image grey(raw.h, raw.w, 1);
+    grey.data = raw.data;
+    binomial_blur_separable(grey, num_threads);
+    return grey;
+}
+
 // 5-tap binomial kernel (1 4 6 4 1)/16, applied separably. Matches the
 // Gaussian pyramid downsampling used by the reference (cuda_downsample).
 static Image downsample_by(const Image& src, int factor) {

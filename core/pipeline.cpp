@@ -21,7 +21,7 @@ Image process_burst(const std::vector<Image>& burst, const Config& cfg,
 
     // --- Reference-frame precomputation (Alg. 1 setup) ---
     report("Reference: grey + pyramid", 0.02f);
-    Image ref_grey = compute_grey_decimate(ref, cfg.bayer_mode);
+    Image ref_grey = compute_grey_align(ref, cfg.bayer_mode, cfg.num_threads);
     Pyramid ref_pyr = build_pyramid(ref_grey, cfg.bm_factors);
 
     report("Reference: local stats", 0.05f);
@@ -37,7 +37,7 @@ Image process_burst(const std::vector<Image>& burst, const Config& cfg,
         float base = 0.05f + 0.85f * (float)(k - 1) / std::max(1, n - 1);
         report("Frame " + std::to_string(k + 1) + ": align", base);
         const Image& comp = burst[k];
-        Image comp_grey = compute_grey_decimate(comp, cfg.bayer_mode);
+        Image comp_grey = compute_grey_align(comp, cfg.bayer_mode, cfg.num_threads);
 
         FlowField flow = align(ref_pyr, ref_grey, comp_grey, cfg, tile_size);
         Image rob = compute_robustness(comp, ref_stats, flow, tile_size, cfg);
@@ -79,7 +79,7 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
 
     // --- Reference precomputation ---
     report("Reference: grey + pyramid", 0.02f);
-    Image ref_grey = compute_grey_decimate(ref, cfg.bayer_mode);
+    Image ref_grey = compute_grey_align(ref, cfg.bayer_mode, cfg.num_threads);
     Pyramid ref_pyr = build_pyramid(ref_grey, cfg.bm_factors);
     RefStats ref_stats = init_robustness(ref, cfg);
     CovField ref_covs = estimate_kernels(ref, cfg);
@@ -89,7 +89,7 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
     for (int k = 1; k < n; ++k) {
         report("Frame " + std::to_string(k + 1) + ": analyze",
                0.03f + 0.50f * (float)(k - 1) / std::max(1, n - 1));
-        Image comp_grey = compute_grey_decimate(burst[k], cfg.bayer_mode);
+        Image comp_grey = compute_grey_align(burst[k], cfg.bayer_mode, cfg.num_threads);
         FrameData& fd = frames[k - 1];
         fd.flow = align(ref_pyr, ref_grey, comp_grey, cfg, tile_size);
         fd.robustness = compute_robustness(burst[k], ref_stats, fd.flow, tile_size, cfg);

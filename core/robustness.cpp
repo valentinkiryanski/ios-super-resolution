@@ -1,4 +1,4 @@
-#include "stages.h"
+﻿#include "stages.h"
 #include "parallel.h"
 
 namespace hhsr {
@@ -166,8 +166,12 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
     local_stats_3x3(guide, cmeans, cvars);
     int nc = guide.c;
 
-    // Flow tile size expressed in grey pixels (alignment runs on grey).
+    // Flow tile size expressed in alignment-grey pixels.
     int gts = std::max(1, tile_size);
+    const int guide_up = cfg.bayer_mode ? 2 : 1; // raw px per guide px
+    const int flow_up = (cfg.bayer_mode && cfg.align_full_res) ? 1 : guide_up; // raw px per flow px
+    const f32 guide_to_flow = (f32)guide_up / (f32)flow_up;
+    const f32 flow_to_guide = (f32)flow_up / (f32)guide_up;
     int tny = flow.ny, tnx = flow.nx;
 
     // Flow-irregularity map S over the tile grid (Alg. 6 penalty).
@@ -193,8 +197,8 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
     Image R(gh, gw, 1);
     parallel_rows(gh, cfg.num_threads, [&](int y) {
         for (int x = 0; x < gw; ++x) {
-            f32 tgx = (f32)x / gts;
-            f32 tgy = (f32)y / gts;
+            f32 tgx = ((f32)x * guide_to_flow) / gts;
+            f32 tgy = ((f32)y * guide_to_flow) / gts;
             f32 fx = 0.f, fy = 0.f;
             f32 flow_consistency = 1.f;
             sample_flow_edge_aware(flow, tgy, tgx, cfg.r_Mt, fx, fy, flow_consistency);
@@ -203,7 +207,7 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
             for (int c = 0; c < nc; ++c) {
                 f32 rm = ref_stats.means.at(std::min(y, ref_stats.means.h - 1),
                                             std::min(x, ref_stats.means.w - 1), c);
-                f32 cm = bilinear(cmeans, y + fy, x + fx, c);
+                f32 cm = bilinear(cmeans, y + fy * flow_to_guide, x + fx * flow_to_guide, c);
                 f32 dp = std::fabs(rm - cm);
 
                 // Noise model: sigma^2 = alpha*I + beta (affine). This replaces
