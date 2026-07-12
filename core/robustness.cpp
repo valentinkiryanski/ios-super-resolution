@@ -3,6 +3,54 @@
 
 namespace hhsr {
 
+// Same edge-aware tile-flow sampling strategy as merge.
+static inline void sample_flow_edge_aware(const FlowField& flow, f32 gy, f32 gx,
+                                          f32 edge_thresh, f32& out_dx, f32& out_dy) {
+    if (flow.nx <= 0 || flow.ny <= 0) { out_dx = 0.f; out_dy = 0.f; return; }
+
+    gx = clampf(gx, 0.f, (f32)(flow.nx - 1));
+    gy = clampf(gy, 0.f, (f32)(flow.ny - 1));
+
+    int x0 = (int)std::floor(gx), y0 = (int)std::floor(gy);
+    int x1 = std::min(x0 + 1, flow.nx - 1), y1 = std::min(y0 + 1, flow.ny - 1);
+    f32 fx = gx - x0, fy = gy - y0;
+
+    f32 dx00 = flow.dx(y0, x0), dy00 = flow.dy(y0, x0);
+    f32 dx10 = flow.dx(y0, x1), dy10 = flow.dy(y0, x1);
+    f32 dx01 = flow.dx(y1, x0), dy01 = flow.dy(y1, x0);
+    f32 dx11 = flow.dx(y1, x1), dy11 = flow.dy(y1, x1);
+
+    auto diff2 = [](f32 ax, f32 ay, f32 bx, f32 by) {
+        f32 dx = ax - bx, dy = ay - by;
+        return dx * dx + dy * dy;
+    };
+
+    f32 max_diff2 = 0.f;
+    max_diff2 = std::max(max_diff2, diff2(dx00, dy00, dx10, dy10));
+    max_diff2 = std::max(max_diff2, diff2(dx00, dy00, dx01, dy01));
+    max_diff2 = std::max(max_diff2, diff2(dx00, dy00, dx11, dy11));
+    max_diff2 = std::max(max_diff2, diff2(dx10, dy10, dx01, dy01));
+    max_diff2 = std::max(max_diff2, diff2(dx10, dy10, dx11, dy11));
+    max_diff2 = std::max(max_diff2, diff2(dx01, dy01, dx11, dy11));
+
+    if (max_diff2 > edge_thresh * edge_thresh) {
+        int xn = (int)std::lround(gx);
+        int yn = (int)std::lround(gy);
+        xn = std::max(0, std::min(xn, flow.nx - 1));
+        yn = std::max(0, std::min(yn, flow.ny - 1));
+        out_dx = flow.dx(yn, xn);
+        out_dy = flow.dy(yn, xn);
+        return;
+    }
+
+    f32 w00 = (1.f - fx) * (1.f - fy);
+    f32 w10 = fx * (1.f - fy);
+    f32 w01 = (1.f - fx) * fy;
+    f32 w11 = fx * fy;
+    out_dx = w00 * dx00 + w10 * dx10 + w01 * dx01 + w11 * dx11;
+    out_dy = w00 * dy00 + w10 * dy10 + w01 * dy01 + w11 * dy11;
+}
+
 // Alg. 7: guide image at half resolution. For bayer, average the two greens
 // and keep R/B, undoing white balance. For grey mode the input is the guide.
 static Image compute_guide(const Image& raw, const Config& cfg) {
@@ -116,10 +164,13 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
     // R at grey resolution.
     Image R(gh, gw, 1);
     parallel_rows(gh, cfg.num_threads, [&](int y) {
-        int ty = std::min(y / gts, tny - 1);
         for (int x = 0; x < gw; ++x) {
-            int tx = std::min(x / gts, tnx - 1);
-            f32 fx = flow.dx(ty, tx), fy = flow.dy(ty, tx);
+            f32 tgx = (f32)x / gts;
+            f32 tgy = (f32)y / gts;
+            int tx = std::min((int)tgx, tnx - 1);
+            int ty = std::min((int)tgy, tny - 1);
+            f32 fx = 0.f, fy = 0.f;
+            sample_flow_edge_aware(flow, tgy, tgx, cfg.r_Mt, fx, fy);
 
             f32 d_sq = 0.f, sigma_sq = 0.f;
             for (int c = 0; c < nc; ++c) {

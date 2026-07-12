@@ -23,8 +23,8 @@ void tune_config_snr(const Image& ref_raw, Config& cfg) {
     cfg.D_th = lerpf(snr, 6.f, 30.f, 0.81f, 0.71f);
     cfg.D_tr = lerpf(snr, 6.f, 30.f, 1.24f, 1.0f);
 
-    int Ts = (snr <= 14.f) ? 64 : (snr <= 22.f) ? 32 : 16;
-    cfg.bm_tile_sizes = {Ts, Ts, Ts, std::max(4, Ts / 2)};
+    // Match Python reference tile sizes across pyramid levels.
+    cfg.bm_tile_sizes = {16, 16, 16, 8};
 }
 
 } // namespace hhsr
