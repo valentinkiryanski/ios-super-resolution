@@ -5,8 +5,14 @@ namespace hhsr {
 
 // Same edge-aware tile-flow sampling strategy as merge.
 static inline void sample_flow_edge_aware(const FlowField& flow, f32 gy, f32 gx,
-                                          f32 edge_thresh, f32& out_dx, f32& out_dy) {
-    if (flow.nx <= 0 || flow.ny <= 0) { out_dx = 0.f; out_dy = 0.f; return; }
+                                          f32 edge_thresh, f32& out_dx, f32& out_dy,
+                                          f32& consistency) {
+    if (flow.nx <= 0 || flow.ny <= 0) {
+        out_dx = 0.f;
+        out_dy = 0.f;
+        consistency = 0.f;
+        return;
+    }
 
     gx = clampf(gx, 0.f, (f32)(flow.nx - 1));
     gy = clampf(gy, 0.f, (f32)(flow.ny - 1));
@@ -33,6 +39,9 @@ static inline void sample_flow_edge_aware(const FlowField& flow, f32 gy, f32 gx,
     max_diff2 = std::max(max_diff2, diff2(dx10, dy10, dx11, dy11));
     max_diff2 = std::max(max_diff2, diff2(dx01, dy01, dx11, dy11));
 
+    f32 max_diff = std::sqrt(max_diff2);
+    consistency = clampf(edge_thresh / std::max(max_diff, edge_thresh), 0.f, 1.f);
+
     if (max_diff2 > edge_thresh * edge_thresh) {
         int xn = (int)std::lround(gx);
         int yn = (int)std::lround(gy);
@@ -49,6 +58,25 @@ static inline void sample_flow_edge_aware(const FlowField& flow, f32 gy, f32 gx,
     f32 w11 = fx * fy;
     out_dx = w00 * dx00 + w10 * dx10 + w01 * dx01 + w11 * dx11;
     out_dy = w00 * dy00 + w10 * dy10 + w01 * dy01 + w11 * dy11;
+}
+
+static inline f32 sample_tile_scalar_bilinear(const std::vector<f32>& grid, int h, int w,
+                                              f32 y, f32 x) {
+    if (w <= 0 || h <= 0) return 0.f;
+    x = clampf(x, 0.f, (f32)(w - 1));
+    y = clampf(y, 0.f, (f32)(h - 1));
+    int x0 = (int)std::floor(x), y0 = (int)std::floor(y);
+    int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
+    f32 fx = x - x0, fy = y - y0;
+
+    f32 v00 = grid[(size_t)y0 * w + x0];
+    f32 v10 = grid[(size_t)y0 * w + x1];
+    f32 v01 = grid[(size_t)y1 * w + x0];
+    f32 v11 = grid[(size_t)y1 * w + x1];
+
+    f32 top = v00 * (1.f - fx) + v10 * fx;
+    f32 bot = v01 * (1.f - fx) + v11 * fx;
+    return top * (1.f - fy) + bot * fy;
 }
 
 // Alg. 7: guide image at half resolution. For bayer, average the two greens
@@ -167,10 +195,9 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
         for (int x = 0; x < gw; ++x) {
             f32 tgx = (f32)x / gts;
             f32 tgy = (f32)y / gts;
-            int tx = std::min((int)tgx, tnx - 1);
-            int ty = std::min((int)tgy, tny - 1);
             f32 fx = 0.f, fy = 0.f;
-            sample_flow_edge_aware(flow, tgy, tgx, cfg.r_Mt, fx, fy);
+            f32 flow_consistency = 1.f;
+            sample_flow_edge_aware(flow, tgy, tgx, cfg.r_Mt, fx, fy, flow_consistency);
 
             f32 d_sq = 0.f, sigma_sq = 0.f;
             for (int c = 0; c < nc; ++c) {
@@ -194,8 +221,9 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
                 f32 shrink = dp_sq / (dp_sq + d_t_sq);
                 d_sq += dp_sq * shrink * shrink;
             }
-            f32 s = S[(size_t)ty * tnx + tx];
-            R.at(y, x) = clampf(s * std::exp(-d_sq / std::max(sigma_sq, 1e-8f)) - cfg.r_t, 0.f, 1.f);
+            f32 s = sample_tile_scalar_bilinear(S, tny, tnx, tgy, tgx);
+            f32 gate = s * flow_consistency;
+            R.at(y, x) = clampf(gate * std::exp(-d_sq / std::max(sigma_sq, 1e-8f)) - cfg.r_t, 0.f, 1.f);
         }
     });
 

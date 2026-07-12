@@ -5,10 +5,17 @@ namespace hhsr {
 
 // Bilinear flow sampling on the tile grid with motion-edge protection.
 // If neighboring tile motions disagree strongly, fall back to nearest tile
-// to avoid blending across moving subject boundaries.
+// to avoid blending across moving subject boundaries. Also returns a
+// consistency score in [0,1] used to downweight uncertain motion regions.
 static inline void sample_flow_edge_aware(const FlowField& flow, f32 gy, f32 gx,
-                                          f32 edge_thresh, f32& out_dx, f32& out_dy) {
-    if (flow.nx <= 0 || flow.ny <= 0) { out_dx = 0.f; out_dy = 0.f; return; }
+                                          f32 edge_thresh, f32& out_dx, f32& out_dy,
+                                          f32& consistency) {
+    if (flow.nx <= 0 || flow.ny <= 0) {
+        out_dx = 0.f;
+        out_dy = 0.f;
+        consistency = 0.f;
+        return;
+    }
 
     gx = clampf(gx, 0.f, (f32)(flow.nx - 1));
     gy = clampf(gy, 0.f, (f32)(flow.ny - 1));
@@ -35,6 +42,9 @@ static inline void sample_flow_edge_aware(const FlowField& flow, f32 gy, f32 gx,
     max_diff2 = std::max(max_diff2, diff2(dx10, dy10, dx11, dy11));
     max_diff2 = std::max(max_diff2, diff2(dx01, dy01, dx11, dy11));
 
+    f32 max_diff = std::sqrt(max_diff2);
+    consistency = clampf(edge_thresh / std::max(max_diff, edge_thresh), 0.f, 1.f);
+
     if (max_diff2 > edge_thresh * edge_thresh) {
         int xn = (int)std::lround(gx);
         int yn = (int)std::lround(gy);
@@ -51,6 +61,18 @@ static inline void sample_flow_edge_aware(const FlowField& flow, f32 gy, f32 gx,
     f32 w11 = fx * fy;
     out_dx = w00 * dx00 + w10 * dx10 + w01 * dx01 + w11 * dx11;
     out_dy = w00 * dy00 + w10 * dy10 + w01 * dy01 + w11 * dy11;
+}
+
+static inline f32 sample_scalar_bilinear(const Image& img, f32 y, f32 x) {
+    if (img.w <= 0 || img.h <= 0) return 0.f;
+    y = clampf(y, 0.f, (f32)(img.h - 1));
+    x = clampf(x, 0.f, (f32)(img.w - 1));
+    int y0 = (int)std::floor(y), x0 = (int)std::floor(x);
+    int y1 = std::min(y0 + 1, img.h - 1), x1 = std::min(x0 + 1, img.w - 1);
+    f32 fy = y - y0, fx = x - x0;
+    f32 top = img.at(y0, x0) * (1.f - fx) + img.at(y0, x1) * fx;
+    f32 bot = img.at(y1, x0) * (1.f - fx) + img.at(y1, x1) * fx;
+    return top * (1.f - fy) + bot * fy;
 }
 
 // Bilinearly interpolate the 2x2 covariance field at (kmap_i, kmap_j) and
@@ -101,6 +123,7 @@ static void accumulate(const Image& img, const FlowField* flow, const CovField& 
             f32 lr_y = (hr_i + 0.5f) / scale;
 
             f32 flowx = 0.f, flowy = 0.f;
+            f32 flow_consistency = 1.f;
             if (flow) {
                 // Sample flow in tile coordinates (grey space). Blend only when
                 // neighboring flows are consistent to reduce visible tile seams
@@ -108,7 +131,7 @@ static void accumulate(const Image& img, const FlowField* flow, const CovField& 
                 f32 gx = (lr_x / up) / tile_size;
                 f32 gy = (lr_y / up) / tile_size;
                 f32 fdx = 0.f, fdy = 0.f;
-                sample_flow_edge_aware(*flow, gy, gx, cfg.r_Mt, fdx, fdy);
+                sample_flow_edge_aware(*flow, gy, gx, cfg.r_Mt, fdx, fdy, flow_consistency);
                 // Grey-pixel displacement -> raw-pixel displacement.
                 flowx = fdx * up;
                 flowy = fdy * up;
@@ -117,10 +140,10 @@ static void accumulate(const Image& img, const FlowField* flow, const CovField& 
             f32 local_r = ref_rob;
             if (robustness) {
                 // Robustness is stored at grey resolution (raw / up).
-                int i_r = std::min((int)(lr_y / up), robustness->h - 1);
-                int j_r = std::min((int)(lr_x / up), robustness->w - 1);
-                local_r = robustness->at(i_r, j_r);
+                local_r = sample_scalar_bilinear(*robustness, lr_y / up, lr_x / up);
             }
+            local_r *= flow_consistency;
+            if (local_r <= 1e-4f) continue;
 
             f32 lr_mov_x = lr_x + flowx;
             f32 lr_mov_y = lr_y + flowy;
