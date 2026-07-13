@@ -197,8 +197,9 @@ static void ica_refine_level(const AlignLevelPrep& prep, const Image& moving,
 
             for (int it = 0; it < n_iter; ++it) {
                 int ifx = (int)fx, ify = (int)fy;
-                f32 frac_x = (f32)std::modf(fx, nullptr);
-                f32 frac_y = (f32)std::modf(fy, nullptr);
+                f32 intpart = 0.f;
+                f32 frac_x = std::modf(fx, &intpart);
+                f32 frac_y = std::modf(fy, &intpart);
                 f32 b0 = 0, b1 = 0;
                 for (int i = 0; i < tile_size; ++i) {
                     int gy = oy + i;
