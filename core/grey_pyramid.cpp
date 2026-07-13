@@ -1,5 +1,6 @@
 #include "stages.h"
 #include "parallel.h"
+#include "fft.h"
 
 namespace hhsr {
 
@@ -18,7 +19,7 @@ Image compute_grey_decimate(const Image& raw, bool bayer_mode) {
 }
 
 // Separable [1,2,1]/4 blur, two passes. Low-cost low-pass before alignment.
-static void binomial_blur_separable(Image& img, int num_threads) {
+[[maybe_unused]] static void binomial_blur_separable(Image& img, int num_threads) {
     const int h = img.h, w = img.w;
     Image tmp(h, w, 1);
     auto pass = [&](Image& dst, const Image& src) {
@@ -44,11 +45,12 @@ static void binomial_blur_separable(Image& img, int num_threads) {
 }
 
 Image compute_grey_align(const Image& raw, bool bayer_mode, int num_threads) {
+    (void)num_threads;
+    // Python parity (grey_method: FFT): the alignment grey is the full-resolution
+    // FFT ideal low-pass of the raw Bayer frame (Alg. 3). In grey mode the raw is
+    // already single-channel and is used directly.
     if (!bayer_mode) return raw;
-    Image grey(raw.h, raw.w, 1);
-    grey.data = raw.data;
-    binomial_blur_separable(grey, num_threads);
-    return grey;
+    return fft_grey_lowpass(raw);
 }
 
 // 5-tap binomial kernel (1 4 6 4 1)/16, applied separably. Matches the

@@ -39,6 +39,7 @@ targets:
       # Portable pipeline (vendored copy of the desktop/Android core).
       - path: core
         includes:
+          - "fft.cpp"
           - "grey_pyramid.cpp"
           - "align.cpp"
           - "robustness.cpp"
@@ -59,6 +60,10 @@ targets:
         excludes:
           - "**/*_ph.cpp"
         optional: true
+    dependencies:
+      # Accelerate/vDSP powers the power-of-two FFTs used by the FFT grey
+      # low-pass and FFT block matching (core/fft.cpp).
+      - sdk: Accelerate.framework
     info:
       path: Sources/Info.plist
       properties:
