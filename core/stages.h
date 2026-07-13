@@ -5,7 +5,9 @@
 //
 #include "types.h"
 #include "fft.h"
+#include "align_cache.h"
 #include <vector>
+#include <string>
 
 namespace hhsr {
 
@@ -36,23 +38,56 @@ Image gaussian_blur(const Image& src, float sigma);
 // ---- align.cpp ----------------------------------------------------------
 // Per-pyramid-level data precomputed in init_alignment (alignment.py).
 struct AlignLevelPrep {
-    Image ref_lvl;
-    Image gradx;
-    Image grady;
+    GreyPlane ref_lvl;
+    GreyPlane gradx;
+    GreyPlane grady;
     int tile_size = 0;
     int search_radius = 0;
     int ny = 0;
     int nx = 0;
     int patch_P = 0;           // tile_size + 2*search_radius
+    int rfft_len = 0;          // patch_P * (patch_P/2+1)
     std::vector<f32> hessian;  // ny*nx*4: h00,h01,h10,h11
+    MmapBlob ref_rfft;         // mmap'd precomputed ref rfft2 tiles (disk)
+    std::vector<cf> ref_rfft_ram; // in-RAM fallback when cache_dir is empty
+
+    const cf* ref_rfft_tile(int ty, int tx) const {
+        if (rfft_len <= 0 || ty < 0 || tx < 0 || ty >= ny || tx >= nx) return nullptr;
+        size_t off = (size_t)(ty * nx + tx) * (size_t)rfft_len;
+        if (!ref_rfft_ram.empty()) return ref_rfft_ram.data() + off;
+        if (!ref_rfft.empty())
+            return ((const cf*)((const char*)ref_rfft.bytes() + kRfftFileHeaderBytes)) + off;
+        return nullptr;
+    }
+
+    void release() {
+        ref_lvl.reset();
+        gradx.reset();
+        grady.reset();
+        hessian.clear();
+        hessian.shrink_to_fit();
+        ref_rfft.unmap();
+        ref_rfft_ram.clear();
+        ref_rfft_ram.shrink_to_fit();
+    }
 };
 
 struct AlignmentPrep {
     std::vector<AlignLevelPrep> levels; // indexed by pyramid level (0=finest)
+    std::string cache_dir;              // optional on-disk spill root
+
+    void release() {
+        for (auto& L : levels) L.release();
+        levels.clear();
+        cache_dir.clear();
+    }
 };
 
 // alignment.py init_alignment: circular-pad ref, pyramid, tiled rfft, ICA prep.
-AlignmentPrep init_alignment(const Image& ref_grey, const Config& cfg);
+// When cache_dir is non-empty, large buffers (ref pyramid, grads, ref rfft) are
+// streamed to disk and mmap'd so peak RAM stays bounded on device.
+AlignmentPrep init_alignment(const Image& ref_grey, const Config& cfg,
+                             const std::string& cache_dir = "");
 
 // alignment.py align: multi-scale BM + ICA using precomputed reference data.
 FlowField align(const AlignmentPrep& ref_prep, const Image& moving_grey,

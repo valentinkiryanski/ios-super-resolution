@@ -41,6 +41,7 @@ targets:
         includes:
           - "fft.cpp"
           - "grey_pyramid.cpp"
+          - "align_cache.cpp"
           - "align.cpp"
           - "robustness.cpp"
           - "kernels.cpp"

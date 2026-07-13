@@ -191,12 +191,25 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
     const int tile_size = work.bm_tile_sizes.empty() ? 16 : work.bm_tile_sizes[0];
     const int nch = work.bayer_mode ? 3 : 1;
 
+    fs::path cache = fs::path(dng_path).parent_path() /
+                     (fs::path(dng_path).stem().string() + "_cache");
+    std::error_code ec;
+    fs::remove_all(cache, ec);
+    fs::create_directories(cache, ec);
+    const std::string align_cache = (cache / "align").string();
+    fs::create_directories(align_cache, ec);
+
     report("Reference: grey + alignment prep", 0.05f);
     Image ref_grey = work.align_full_res
         ? compute_grey_align(ref, work.bayer_mode, work.num_threads)
         : compute_grey_decimate(ref, work.bayer_mode);
-    AlignmentPrep ref_align = init_alignment(ref_grey, work);
+    AlignmentPrep ref_align = init_alignment(ref_grey, work, align_cache);
     ref_grey = Image();
+    if (ref_align.levels.empty()) {
+        fs::remove_all(cache, ec);
+        report("Error: alignment prep failed", 1.f);
+        return Image();
+    }
     RefStats ref_stats = init_robustness(ref, work);
     CovField ref_covs = estimate_kernels(ref, work);
     Image accumulated_r;
@@ -204,12 +217,6 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
 
     // Reference Bayer not needed during comparison analysis — reload for merge pass.
     ref = Image();
-
-    fs::path cache = fs::path(dng_path).parent_path() /
-                     (fs::path(dng_path).stem().string() + "_cache");
-    std::error_code ec;
-    fs::remove_all(cache, ec);
-    fs::create_directories(cache, ec);
 
     // Pass 1 — analyze one comparison frame at a time; persist analysis to disk.
     int n_comp_ok = 0;
@@ -254,7 +261,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
 
     // Release reference-side helpers not needed during merge.
     ref_grey = Image();
-    ref_align = AlignmentPrep();
+    ref_align.release();
     ref_stats = RefStats();
 
     report("Loading frames for merge", 0.44f);

@@ -1,15 +1,45 @@
 #include "stages.h"
+#include "align_cache.h"
 #include "parallel.h"
 #include "fft.h"
 #include <cmath>
+#include <cstdio>
+#include <filesystem>
 #include <limits>
 
 namespace hhsr {
 
+namespace fs = std::filesystem;
+
 namespace {
 
-// ICA.py compute_hessian
-static void compute_hessian(const Image& gradx, const Image& grady,
+static void compute_hessian_images(const Image& gradx, const Image& grady,
+                                   int tile_size, int ny, int nx,
+                                   std::vector<f32>& hessian) {
+    hessian.assign((size_t)ny * nx * 4, 0.f);
+    for (int ty = 0; ty < ny; ++ty) {
+        for (int tx = 0; tx < nx; ++tx) {
+            f32 h00 = 0, h01 = 0, h11 = 0;
+            int oy = ty * tile_size, ox = tx * tile_size;
+            for (int i = 0; i < tile_size; ++i) {
+                for (int j = 0; j < tile_size; ++j) {
+                    f32 gx = gradx.at(oy + i, ox + j);
+                    f32 gy = grady.at(oy + i, ox + j);
+                    h00 += gx * gx;
+                    h01 += gx * gy;
+                    h11 += gy * gy;
+                }
+            }
+            size_t b = ((size_t)ty * nx + tx) * 4;
+            hessian[b + 0] = h00;
+            hessian[b + 1] = h01;
+            hessian[b + 2] = h01;
+            hessian[b + 3] = h11;
+        }
+    }
+}
+
+static void compute_hessian(const GreyPlane& gradx, const GreyPlane& grady,
                             int tile_size, int ny, int nx,
                             std::vector<f32>& hessian) {
     hessian.assign((size_t)ny * nx * 4, 0.f);
@@ -35,7 +65,6 @@ static void compute_hessian(const Image& gradx, const Image& grady,
     }
 }
 
-// alignment.py upscale_lvl
 static FlowField upscale_lvl(const FlowField& in, int ny, int nx, int list_id,
                              const Config& cfg) {
     if (list_id + 1 >= (int)cfg.bm_tile_sizes.size()) {
@@ -88,8 +117,7 @@ static FlowField upscale_lvl(const FlowField& in, int ny, int nx, int list_id,
     return out;
 }
 
-// block_matching.py L1 (spatial; OOB moving samples are zero).
-static void block_match_l1_level(const Image& ref, const Image& moving,
+static void block_match_l1_level(const GreyPlane& ref, const Image& moving,
                                    int tile_size, int search_radius,
                                    FlowField& flow, int num_threads) {
     int ny = flow.ny, nx = flow.nx;
@@ -106,10 +134,10 @@ static void block_match_l1_level(const Image& ref, const Image& moving,
                     f32 cost = 0.f;
                     for (int i = 0; i < tile_size; ++i) {
                         int ry = oy + i;
-                        if (ry >= ref.h) break;
+                        if (ry >= ref.h()) break;
                         for (int j = 0; j < tile_size; ++j) {
                             int rx = ox + j;
-                            if (rx >= ref.w) break;
+                            if (rx >= ref.w()) break;
                             int my = ry + igy + sdy, mx = rx + igx + sdx;
                             f32 m = (moving.inside(my, mx)) ? moving.at(my, mx) : 0.f;
                             cost += std::fabs(ref.at(ry, rx) - m);
@@ -128,15 +156,16 @@ static void block_match_l1_level(const Image& ref, const Image& moving,
     });
 }
 
-// block_matching.py L2 (uses precomputed ref rfft per tile).
 static void block_match_l2_level(const AlignLevelPrep& prep, const Image& moving,
                                    FlowField& flow, int num_threads) {
     int ny = prep.ny, nx = prep.nx;
     parallel_rows(ny, num_threads, [&](int ty) {
         for (int tx = 0; tx < nx; ++tx) {
+            const cf* ref_fft = prep.ref_rfft_tile(ty, tx);
+            if (!ref_fft) continue;
             f32 gx = flow.dx(ty, tx), gy = flow.dy(ty, tx);
             int dx = 0, dy = 0;
-            block_match_l2_tile(prep.ref_lvl, moving, ty, tx,
+            block_match_l2_tile(ref_fft, prep.patch_P, moving, ty, tx,
                                 prep.tile_size, prep.search_radius, gx, gy, dx, dy);
             flow.dx(ty, tx) = gx + (f32)dx;
             flow.dy(ty, tx) = gy + (f32)dy;
@@ -144,12 +173,11 @@ static void block_match_l2_level(const AlignLevelPrep& prep, const Image& moving
     });
 }
 
-// ICA.py align_lvl_ica using precomputed gradx/grady/hessian.
 static void ica_refine_level(const AlignLevelPrep& prep, const Image& moving,
                              FlowField& flow, int n_iter, int num_threads) {
-    const Image& ref = prep.ref_lvl;
-    const Image& gradx = prep.gradx;
-    const Image& grady = prep.grady;
+    const GreyPlane& ref = prep.ref_lvl;
+    const GreyPlane& gradx = prep.gradx;
+    const GreyPlane& grady = prep.grady;
     int tile_size = prep.tile_size;
     int ny = flow.ny, nx = flow.nx;
 
@@ -174,10 +202,10 @@ static void ica_refine_level(const AlignLevelPrep& prep, const Image& moving,
                 f32 b0 = 0, b1 = 0;
                 for (int i = 0; i < tile_size; ++i) {
                     int gy = oy + i;
-                    if (gy >= ref.h) break;
+                    if (gy >= ref.h()) break;
                     for (int j = 0; j < tile_size; ++j) {
                         int gx = ox + j;
-                        if (gx >= ref.w) break;
+                        if (gx >= ref.w()) break;
                         f32 dxg = gradx.at(gy, gx), dyg = grady.at(gy, gx);
                         int fl_x = gx + ifx, fl_y = gy + ify;
                         f32 m00, m01, m10, m11;
@@ -216,11 +244,67 @@ static void ica_refine_level(const AlignLevelPrep& prep, const Image& moving,
     });
 }
 
+static bool precompute_ref_rfft_disk(const GreyPlane& ref, AlignLevelPrep& L,
+                                     const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    if (!write_rfft_cache_header(f, L.ny, L.nx, L.rfft_len)) {
+        std::fclose(f);
+        return false;
+    }
+
+    std::vector<f32> tile((size_t)L.patch_P * L.patch_P, 0.f);
+    for (int ty = 0; ty < L.ny; ++ty) {
+        for (int tx = 0; tx < L.nx; ++tx) {
+            int oy = ty * L.tile_size, ox = tx * L.tile_size;
+            std::fill(tile.begin(), tile.end(), 0.f);
+            for (int i = 0; i < L.tile_size; ++i)
+                for (int j = 0; j < L.tile_size; ++j)
+                    tile[(size_t)i * L.patch_P + j] = ref.at(oy + i, ox + j);
+            auto rf = rfft2_real_patch(tile, L.patch_P, L.patch_P);
+            if ((int)rf.size() != L.rfft_len || !write_rfft_tile(f, rf)) {
+                std::fclose(f);
+                return false;
+            }
+        }
+    }
+    std::fclose(f);
+    if (!L.ref_rfft.map_readonly(path)) return false;
+    size_t expected = kRfftFileHeaderBytes +
+                      (size_t)L.ny * L.nx * (size_t)L.rfft_len * sizeof(cf);
+    return L.ref_rfft.size >= expected;
+}
+
+static void precompute_ref_rfft_ram(const GreyPlane& ref, AlignLevelPrep& L) {
+    L.ref_rfft_ram.resize((size_t)L.ny * L.nx * L.rfft_len);
+    std::vector<f32> tile((size_t)L.patch_P * L.patch_P, 0.f);
+    for (int ty = 0; ty < L.ny; ++ty) {
+        for (int tx = 0; tx < L.nx; ++tx) {
+            int oy = ty * L.tile_size, ox = tx * L.tile_size;
+            std::fill(tile.begin(), tile.end(), 0.f);
+            for (int i = 0; i < L.tile_size; ++i)
+                for (int j = 0; j < L.tile_size; ++j)
+                    tile[(size_t)i * L.patch_P + j] = ref.at(oy + i, ox + j);
+            auto rf = rfft2_real_patch(tile, L.patch_P, L.patch_P);
+            std::copy(rf.begin(), rf.end(),
+                      L.ref_rfft_ram.begin() + (size_t)(ty * L.nx + tx) * L.rfft_len);
+        }
+    }
+}
+
 } // namespace
 
-AlignmentPrep init_alignment(const Image& ref_grey, const Config& cfg) {
+AlignmentPrep init_alignment(const Image& ref_grey, const Config& cfg,
+                             const std::string& cache_dir) {
     AlignmentPrep prep;
+    prep.cache_dir = cache_dir;
     if (ref_grey.h <= 0 || ref_grey.w <= 0) return prep;
+
+    const bool use_disk = !cache_dir.empty();
+    if (use_disk) {
+        std::error_code ec;
+        fs::create_directories(cache_dir, ec);
+    }
 
     int tileSize = cfg.bm_tile_sizes.empty() ? 16 : cfg.bm_tile_sizes[0];
     int padH = (ref_grey.h % tileSize != 0) ? (tileSize - ref_grey.h % tileSize) : 0;
@@ -232,19 +316,41 @@ AlignmentPrep init_alignment(const Image& ref_grey, const Config& cfg) {
 
     for (int lvl = 0; lvl < nlev; ++lvl) {
         AlignLevelPrep& L = prep.levels[(size_t)lvl];
-        L.ref_lvl = std::move(pyr.levels[(size_t)lvl]);
+        Image ref_img = std::move(pyr.levels[(size_t)lvl]);
         L.tile_size = (lvl < (int)cfg.bm_tile_sizes.size())
                           ? cfg.bm_tile_sizes[(size_t)lvl] : tileSize;
         L.search_radius = (lvl < (int)cfg.bm_search_radii.size())
                               ? cfg.bm_search_radii[(size_t)lvl] : 2;
-        if (L.tile_size <= 0 || L.ref_lvl.h <= 0 || L.ref_lvl.w <= 0) continue;
-        L.ny = L.ref_lvl.h / L.tile_size;
-        L.nx = L.ref_lvl.w / L.tile_size;
+        if (L.tile_size <= 0 || ref_img.h <= 0 || ref_img.w <= 0) continue;
+        L.ny = ref_img.h / L.tile_size;
+        L.nx = ref_img.w / L.tile_size;
         L.patch_P = L.tile_size + 2 * L.search_radius;
+        L.rfft_len = L.patch_P * (L.patch_P / 2 + 1);
         if (L.ny <= 0 || L.nx <= 0) continue;
 
-        compute_sobel_grad_same(L.ref_lvl, L.gradx, L.grady);
-        compute_hessian(L.gradx, L.grady, L.tile_size, L.ny, L.nx, L.hessian);
+        Image gradx_img, grady_img;
+        compute_sobel_grad_same(ref_img, gradx_img, grady_img);
+        compute_hessian_images(gradx_img, grady_img, L.tile_size, L.ny, L.nx, L.hessian);
+
+        std::string lvl_dir;
+        if (use_disk) {
+            lvl_dir = (fs::path(cache_dir) / ("lvl" + std::to_string(lvl))).string();
+            std::error_code ec;
+            fs::create_directories(lvl_dir, ec);
+            if (!L.ref_lvl.spill(std::move(ref_img), lvl_dir + "/ref.bin") ||
+                !L.gradx.spill(std::move(gradx_img), lvl_dir + "/gradx.bin") ||
+                !L.grady.spill(std::move(grady_img), lvl_dir + "/grady.bin") ||
+                !precompute_ref_rfft_disk(L.ref_lvl, L, lvl_dir + "/rfft.bin")) {
+                prep.release();
+                return AlignmentPrep();
+            }
+        } else {
+            L.ref_lvl.adopt(std::move(ref_img));
+            L.gradx.adopt(std::move(gradx_img));
+            L.grady.adopt(std::move(grady_img));
+            compute_hessian(L.gradx, L.grady, L.tile_size, L.ny, L.nx, L.hessian);
+            precompute_ref_rfft_ram(L.ref_lvl, L);
+        }
     }
     return prep;
 }

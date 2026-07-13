@@ -4,12 +4,15 @@
 #include "noise_curves.h"
 #include "snr_tuning.h"
 #include <vector>
+#include <filesystem>
 
 #ifdef HHSR_USE_VULKAN
 #include "gpu/gpu_merge.h"
 #endif
 
 namespace hhsr {
+
+namespace fs = std::filesystem;
 
 Image process_burst(const std::vector<Image>& burst, const Config& cfg,
                     const ProgressFn& progress) {
@@ -101,7 +104,17 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
     Image ref_grey = work.align_full_res
         ? compute_grey_align(ref, work.bayer_mode, work.num_threads)
         : compute_grey_decimate(ref, work.bayer_mode);
-    AlignmentPrep ref_align = init_alignment(ref_grey, work);
+
+    std::string align_cache;
+    {
+        std::error_code ec;
+        fs::path cache = fs::path(dng_path).parent_path() /
+                         (fs::path(dng_path).stem().string() + "_align_cache");
+        fs::remove_all(cache, ec);
+        fs::create_directories(cache, ec);
+        align_cache = cache.string();
+    }
+    AlignmentPrep ref_align = init_alignment(ref_grey, work, align_cache);
     ref_grey = Image();
     RefStats ref_stats = init_robustness(ref, work);
     CovField ref_covs = estimate_kernels(ref, work);
