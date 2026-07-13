@@ -92,8 +92,14 @@ struct Config {
     std::vector<int> bm_search_radii = {1, 4, 4, 4};
     std::vector<std::string> bm_metrics = {"L1", "L2", "L2", "L2"};
     int  ica_n_iter = 3;
-    // Python parity default: decimated grey for alignment.
-    bool align_full_res = false;
+    // Python parity: configs/default.yaml uses grey_method: FFT, i.e. a
+    // FULL-RESOLUTION low-pass grey for alignment. The flow is therefore in
+    // full raw-pixel units, which is exactly how robustness (upscale_warp_stats,
+    // tile index = raw // tile_size) and merge (lr_mov = lr + flow) consume it.
+    // Using a half-res decimated grey here would make the flow magnitude and
+    // tile indexing 2x inconsistent with those stages, so full-res is required
+    // both for correctness and to match Python.
+    bool align_full_res = true;
 
     // Robustness.
     bool  robustness_enabled = true;
