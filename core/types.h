@@ -76,6 +76,7 @@ struct CFA {
 // Full pipeline configuration, mirroring configs/default.yaml.
 struct Config {
     float scale = 2.0f;
+    int   input_crop_factor = 1; // 2 = center-crop half-res before SR (3 MP -> 12 MP out).
     bool  bayer_mode = true;
 
     // Noise model: sigma^2 = alpha * I + beta   (already scaled for ISO).
@@ -100,7 +101,7 @@ struct Config {
     SelectionLaw selection = SelectionLaw::Linear;
     bool  snr_auto_tune = true;
     float k_detail  = 0.25f;
-    float k_denoise = 3.5f;
+    float k_denoise = 3.0f;
     float D_th      = 0.005f;
     float D_tr      = 0.014f;
     float k_stretch = 4.0f;

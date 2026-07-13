@@ -2,7 +2,6 @@ import AVFoundation
 import Photos
 import UIKit
 import Combine
-import AudioToolbox
 
 /// Back wide (1×), ultra-wide (0.5×), or front selfie camera.
 enum CameraSelection: String, CaseIterable, Identifiable {
@@ -21,6 +20,28 @@ enum CameraSelection: String, CaseIterable, Identifiable {
     }
 }
 
+/// Lens/zoom mode for back-camera RAW capture (2× = center crop before SR).
+enum LensZoomMode: Equatable {
+    case ultraWide
+    case wide1x
+    case wide2x
+
+    var label: String {
+        switch self {
+        case .ultraWide: return "0.5×"
+        case .wide1x: return "1×"
+        case .wide2x: return "2×"
+        }
+    }
+
+    var cropFactor: Int {
+        switch self {
+        case .wide2x: return 2
+        default: return 1
+        }
+    }
+}
+
 /// Owns the capture session, performs a Bayer RAW (DNG) burst, then runs
 /// the multi-frame super-resolution pipeline on a background queue.
 final class CameraModel: NSObject, ObservableObject {
@@ -33,9 +54,9 @@ final class CameraModel: NSObject, ObservableObject {
     @Published var statusText = ""
     @Published var progress: Float = 0
     @Published var lastThumbnail: UIImage?
-    @Published var lastSavedURL: URL?
     @Published var permissionDenied = false
     @Published var cameraSelection: CameraSelection = .wide
+    @Published var lensZoomMode: LensZoomMode = .wide1x
     @Published var availableCameras: [CameraSelection] = [.wide]
     @Published var frameCount: Int = 4 {
         didSet {
@@ -68,7 +89,10 @@ final class CameraModel: NSObject, ObservableObject {
 
     private var activeFrameCount = 4
     private var currentBurstTotal = 4
-    private var pendingCaptures = 0
+    private var burstShutterRemaining = 0
+    private var burstSavedCount = 0
+    private var burstFinishScheduled = false
+    private var burstExposureFrozen = false
     private var capturedDNGs: [URL] = []
     private var burstDir: URL?
     private var isAppActive = true
@@ -133,6 +157,7 @@ final class CameraModel: NSObject, ObservableObject {
             self.sessionQueue.async {
                 self.configureSession()
                 self.discoverCamerasAfterSetup()
+                self.purgeStaleCaptureFiles()
             }
         }
     }
@@ -162,30 +187,18 @@ final class CameraModel: NSObject, ObservableObject {
         applyShutter()
     }
 
-    private func configureAudioSessionForCapture() {
-        session.automaticallyConfiguresApplicationAudioSession = false
-        let audio = AVAudioSession.sharedInstance()
-        try? audio.setCategory(.playAndRecord, mode: .videoRecording, options: [.mixWithOthers, .duckOthers])
-        try? audio.setActive(true)
-    }
-
-    private func beginBurstAudio() {
-        let audio = AVAudioSession.sharedInstance()
-        try? audio.setCategory(.playAndRecord, mode: .videoRecording, options: [.mixWithOthers, .duckOthers])
-        try? audio.setActive(true)
-        // Must be false before any capturePhoto call so iOS does not play per-frame shutter sounds.
-        try? audio.setAllowHapticsAndSystemSoundsDuringRecording(false)
-        AudioServicesPlaySystemSound(1108)
-    }
-
-    private func endBurstAudio() {
-        let audio = AVAudioSession.sharedInstance()
-        try? audio.setAllowHapticsAndSystemSoundsDuringRecording(true)
+    private func applyShutterSoundSuppression(to settings: AVCapturePhotoSettings) {
+        if #available(iOS 18.0, *) {
+            if photoOutput.isShutterSoundSuppressionSupported {
+                settings.isShutterSoundSuppressionEnabled = true
+            }
+        }
     }
 
     private func setResponsiveCaptureEnabled(_ enabled: Bool) {
         if #available(iOS 17.0, *) {
             photoOutput.isResponsiveCaptureEnabled = enabled
+            photoOutput.isAutoDeferredPhotoDeliveryEnabled = false
         }
     }
 
@@ -195,8 +208,24 @@ final class CameraModel: NSObject, ObservableObject {
             guard selection != self.activeCameraSelection else { return }
             if selection != .front { self.lastBackSelection = selection }
             self.activeCameraSelection = selection
-            DispatchQueue.main.async { self.cameraSelection = selection }
+            DispatchQueue.main.async {
+                self.cameraSelection = selection
+                if selection == .ultraWide { self.lensZoomMode = .ultraWide }
+            }
             self.switchCameraDevice(to: selection)
+        }
+    }
+
+    func setLensZoom(_ mode: LensZoomMode) {
+        guard !isBusy else { return }
+        lensZoomMode = mode
+        switch mode {
+        case .ultraWide:
+            guard availableCameras.contains(.ultraWide) else { return }
+            setCamera(.ultraWide)
+        case .wide1x, .wide2x:
+            guard availableCameras.contains(.wide) else { return }
+            setCamera(.wide)
         }
     }
 
@@ -232,6 +261,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     private func configureSession() {
         session.beginConfiguration()
+        session.automaticallyConfiguresApplicationAudioSession = false
         // .photo is required for Bayer RAW capture on iOS.
         session.sessionPreset = .photo
 
@@ -260,9 +290,8 @@ final class CameraModel: NSObject, ObservableObject {
             }
             session.addOutput(photoOutput)
         }
-        photoOutput.maxPhotoQualityPrioritization = .balanced
+        photoOutput.maxPhotoQualityPrioritization = .speed
         setResponsiveCaptureEnabled(false)
-        configureAudioSessionForCapture()
         configureRawCaptureLimits()
         refreshExposureRange()
         applyDefaultDeviceModes()
@@ -445,18 +474,16 @@ final class CameraModel: NSObject, ObservableObject {
         guard !isBusy else { return }
 
         let total = frameCount
-        let lens = cameraSelection.label
+        let lens = lensZoomMode.label
         isBusy = true
         isCapturing = true
         isProcessing = false
         progress = 0
         statusText = "Capturing \(total) frames · \(lens)"
-        beginBurstAudio()
 
         sessionQueue.async {
             guard self.photoOutput.availableRawPhotoPixelFormatTypes.first != nil else {
                 DispatchQueue.main.async {
-                    self.endBurstAudio()
                     self.isBusy = false
                     self.isCapturing = false
                     self.statusText = "RAW capture not supported on this camera"
@@ -470,21 +497,27 @@ final class CameraModel: NSObject, ObservableObject {
             self.burstDir = dir
             self.capturedDNGs.removeAll()
             self.currentBurstTotal = self.activeFrameCount
-            self.pendingCaptures = self.currentBurstTotal
+            self.burstShutterRemaining = self.currentBurstTotal
+            self.burstSavedCount = 0
+            self.burstFinishScheduled = false
+            self.burstExposureFrozen = false
 
-            self.photoOutput.maxPhotoQualityPrioritization = .speed
-            self.setResponsiveCaptureEnabled(true)
-            self.lockForBurst()
+            self.prepareForBurst()
             guard self.captureNextRaw() else { return }
         }
     }
 
     private func abortBurst(_ message: String) {
         sessionQueue.async {
-            self.pendingCaptures = 0
+            let dir = self.burstDir
+            self.burstDir = nil
+            self.burstShutterRemaining = 0
+            self.burstSavedCount = 0
+            self.burstFinishScheduled = false
+            self.burstExposureFrozen = false
             self.capturedDNGs.removeAll()
             self.restoreCaptureQuality()
-            DispatchQueue.main.async { self.endBurstAudio() }
+            self.removeBurstDir(dir)
             if let d = self.device, (try? d.lockForConfiguration()) != nil {
                 if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
                 if d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
@@ -511,17 +544,25 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
-    private func lockForBurst() {
+    private func prepareForBurst() {
         guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
         if d.isFocusModeSupported(.locked) { d.focusMode = .locked }
         if d.isWhiteBalanceModeSupported(.locked) { d.whiteBalanceMode = .locked }
-        if shutterIsAuto, d.isExposureModeSupported(.locked) { d.exposureMode = .locked }
+        d.unlockForConfiguration()
+    }
+
+    private func freezeExposureForBurstIfNeeded() {
+        guard !burstExposureFrozen else { return }
+        burstExposureFrozen = true
+        guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
+        if d.isExposureModeSupported(.custom) {
+            d.setExposureModeCustom(duration: d.exposureDuration, iso: d.iso, completionHandler: nil)
+        }
         d.unlockForConfiguration()
     }
 
     private func unlockAfterBurst() {
         sessionQueue.async {
-            self.restoreCaptureQuality()
             guard let d = self.device, (try? d.lockForConfiguration()) != nil else { return }
             if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
             if d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
@@ -548,13 +589,20 @@ final class CameraModel: NSObject, ObservableObject {
         settings.photoQualityPrioritization = .speed
         settings.isAutoStillImageStabilizationEnabled = false
         applyRawCaptureLimits(to: settings)
+        applyShutterSoundSuppression(to: settings)
         photoOutput.capturePhoto(with: settings, delegate: self)
         return true
     }
 
     private func restoreCaptureQuality() {
-        photoOutput.maxPhotoQualityPrioritization = .balanced
-        setResponsiveCaptureEnabled(false)
+        // Quality/speed left at .speed for the whole session; nothing to restore after burst.
+    }
+
+    private func scheduleBurstFinishIfNeeded() {
+        guard !burstFinishScheduled, burstSavedCount >= currentBurstTotal else { return }
+        burstFinishScheduled = true
+        unlockAfterBurst()
+        processingQueue.async { self.processBurst() }
     }
 
     private func configureRawCaptureLimits() {
@@ -598,10 +646,47 @@ final class CameraModel: NSObject, ObservableObject {
 
     // MARK: - Processing
 
+    /// Remove leftover burst folders (~500 MB each) from tmp after crashes or older builds.
+    private func purgeStaleCaptureFiles() {
+        processingQueue.async {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory
+            if let entries = try? fm.contentsOfDirectory(
+                at: tmp, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for url in entries {
+                    let name = url.lastPathComponent
+                    if name.hasPrefix("burst_") || name.hasSuffix("_cache") {
+                        try? fm.removeItem(at: url)
+                    }
+                }
+            }
+            if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first,
+               let entries = try? fm.contentsOfDirectory(
+                at: caches, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for url in entries {
+                    let name = url.lastPathComponent
+                    if name.hasPrefix("burst_") || name.hasSuffix("_cache") {
+                        try? fm.removeItem(at: url)
+                    }
+                }
+            }
+        }
+    }
+
+    private func removeBurstDir(_ dir: URL?) {
+        guard let dir else { return }
+        let path = dir.path
+        processingQueue.async {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
     private func processBurst() {
         let paths = capturedDNGs.map { $0.path }
         let burstDir = self.burstDir
         guard paths.count >= 2 else {
+            removeBurstDir(burstDir)
+            self.burstDir = nil
             finish(success: false, message: "Not enough frames captured")
             return
         }
@@ -616,10 +701,12 @@ final class CameraModel: NSObject, ObservableObject {
         }
 
         var preview: UIImage?
+        let cropFactor = Int32(lensZoomMode.cropFactor)
         let ok = SRBridge.processDNGs(
             paths,
             toPath: outURL.path,
             scale: 2.0,
+            cropFactor: cropFactor,
             progress: { [weak self] stage, frac in
                 DispatchQueue.main.async {
                     self?.progress = 0.15 + frac * 0.85
@@ -634,6 +721,8 @@ final class CameraModel: NSObject, ObservableObject {
         if ok {
             saveToPhotos(url: outURL, preview: preview, burstDir: burstDir)
         } else {
+            removeBurstDir(burstDir)
+            self.burstDir = nil
             finish(success: false, message: "Processing failed")
         }
     }
@@ -643,10 +732,11 @@ final class CameraModel: NSObject, ObservableObject {
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
                     self.lastThumbnail = preview
-                    self.lastSavedURL = url
-                    self.finish(success: true, message: "Saved to app storage (grant Photos access to save to library)")
+                    self.finish(success: false,
+                                message: "Grant Photos access to save captures")
                 }
-                self.cleanupBurstDir(burstDir, keep: url)
+                self.removeBurstDir(burstDir)
+                self.burstDir = nil
                 return
             }
             PHPhotoLibrary.shared().performChanges({
@@ -657,31 +747,19 @@ final class CameraModel: NSObject, ObservableObject {
             }, completionHandler: { success, _ in
                 DispatchQueue.main.async {
                     self.lastThumbnail = preview
-                    self.lastSavedURL = url
                     self.finish(success: success,
-                                message: success ? "Saved super-res DNG to Photos" : "Saved to app storage")
+                                message: success
+                                    ? "Saved super-res DNG to Photos"
+                                    : "Could not save to Photos")
                 }
-                self.cleanupBurstDir(burstDir, keep: url)
+                self.removeBurstDir(burstDir)
+                self.burstDir = nil
             })
-        }
-    }
-
-    private func cleanupBurstDir(_ dir: URL?, keep output: URL) {
-        guard let dir = dir else { return }
-        processingQueue.async {
-            guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
-            for name in names {
-                let url = dir.appendingPathComponent(name)
-                if url.path != output.path {
-                    try? FileManager.default.removeItem(at: url)
-                }
-            }
         }
     }
 
     private func finish(success: Bool, message: String) {
         DispatchQueue.main.async {
-            self.endBurstAudio()
             self.isBusy = false
             self.isCapturing = false
             self.isProcessing = false
@@ -695,12 +773,25 @@ final class CameraModel: NSObject, ObservableObject {
 
 extension CameraModel: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput,
+                     didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
+        sessionQueue.async {
+            guard self.burstDir != nil, self.burstShutterRemaining > 0 else { return }
+            self.burstShutterRemaining -= 1
+            if self.burstShutterRemaining > 0 {
+                self.freezeExposureForBurstIfNeeded()
+                _ = self.captureNextRaw()
+            }
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput,
                      didFinishProcessingPhoto photo: AVCapturePhoto,
                      error: Error?) {
         if let error = error {
             abortBurst("Capture error: \(error.localizedDescription)")
             return
         }
+        guard burstDir != nil else { return }
 
         if photo.isRawPhoto, let dir = burstDir {
             autoreleasepool {
@@ -720,20 +811,13 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             }
         }
 
-        pendingCaptures -= 1
+        burstSavedCount += 1
         DispatchQueue.main.async {
-            let done = self.currentBurstTotal - self.pendingCaptures
-            self.progress = Float(done) / Float(self.currentBurstTotal) * 0.15
+            self.progress = Float(self.burstSavedCount) / Float(self.currentBurstTotal) * 0.15
         }
 
-        if pendingCaptures > 0 {
-            sessionQueue.async {
-                guard self.captureNextRaw() else { return }
-            }
-        } else {
-            unlockAfterBurst()
-            DispatchQueue.main.async { self.endBurstAudio() }
-            processingQueue.async { self.processBurst() }
+        sessionQueue.async {
+            self.scheduleBurstFinishIfNeeded()
         }
     }
 }
