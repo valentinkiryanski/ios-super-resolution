@@ -1,4 +1,4 @@
-#include "raw_io.h"
+﻿#include "raw_io.h"
 #include <random>
 #include <cmath>
 #include <algorithm>
@@ -143,7 +143,7 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
 Image load_raw_frame(const std::string& path, Config& cfg, bool is_reference,
                      int crop_h, int crop_w) {
 #ifdef HAVE_LIBRAW
-    // LibRaw embeds a multi-MB libraw_data_t — must not live on the small GCD
+    // LibRaw embeds a multi-MB libraw_data_t ΓÇö must not live on the small GCD
     // worker stack (~512 KB) or iOS kills the thread (SIGBUS / stack guard).
     std::unique_ptr<LibRaw> raw(new LibRaw());
     if (raw->open_file(path.c_str()) != LIBRAW_SUCCESS) return Image();

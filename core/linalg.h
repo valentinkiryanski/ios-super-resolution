@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 //
 // 2x2 linear-algebra helpers, ported from linalg.py (get_eigen_elmts_2x2,
 // invert_2x2, etc.). Symmetric-matrix eigendecomposition follows the

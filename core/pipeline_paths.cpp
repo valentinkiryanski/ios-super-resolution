@@ -191,14 +191,13 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
     const int tile_size = work.bm_tile_sizes.empty() ? 16 : work.bm_tile_sizes[0];
     const int nch = work.bayer_mode ? 3 : 1;
 
-    report("Reference: grey + pyramid", 0.05f);
+    report("Reference: grey + alignment prep", 0.05f);
     Image ref_grey = compute_grey_align(ref, work.bayer_mode, work.num_threads);
-    Pyramid ref_pyr = build_pyramid(ref_grey, work.bm_factors);
     RefStats ref_stats = init_robustness(ref, work);
     CovField ref_covs = estimate_kernels(ref, work);
-
-    // Reference Bayer not needed during comparison analysis — reload for merge pass.
     ref = Image();
+    AlignmentRef align_ref = init_alignment(ref_grey, work);
+    align_ref.full_res_grey = work.bayer_mode;
 
     fs::path cache = fs::path(dng_path).parent_path() /
                      (fs::path(dng_path).stem().string() + "_cache");
@@ -216,7 +215,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
         if (comp.h <= 0) continue;
 
         Image comp_grey = compute_grey_align(comp, work.bayer_mode, work.num_threads);
-        FlowField flow = align(ref_pyr, ref_grey, comp_grey, work, tile_size);
+        FlowField flow = align_frame(align_ref, comp_grey, work);
         Image rob = compute_robustness(comp, ref_stats, flow, tile_size, work);
         CovField covs = estimate_kernels(comp, work);
 
@@ -242,9 +241,8 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
         return Image();
     }
 
-    // Release reference-side helpers not needed during merge.
     ref_grey = Image();
-    ref_pyr = Pyramid();
+    align_ref = AlignmentRef();
     ref_stats = RefStats();
 
     report("Loading frames for merge", 0.44f);
@@ -257,7 +255,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
 
     std::vector<CachedCompFrame> cached;
     std::vector<CachedCompMeta> cached_meta;
-    const bool stream_comp_raw = (n - 1) > 4; // 6+ frames: stream; ≤5 uses fast preload
+    const bool stream_comp_raw = (n - 1) > 4; // 6+ frames: stream raw from disk
 
     if (stream_comp_raw) {
         cached_meta.reserve(n - 1);

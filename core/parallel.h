@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 //
 // Row-parallel for loops. On Apple platforms uses GCD (reuses a worker pool);
 // std::thread per call was spawning hundreds of threads during band merge.
@@ -17,16 +17,28 @@ namespace hhsr {
 inline int resolve_threads(int requested) {
     if (requested > 0) return requested;
     unsigned hc = std::thread::hardware_concurrency();
-    return hc == 0 ? 4 : (int)hc;
+    int n = hc == 0 ? 4 : (int)hc;
+#ifdef __APPLE__
+    // Cap at 6 performance cores ΓÇö avoids oversubscription and thermal spikes.
+    n = std::min(n, 6);
+#endif
+    return n;
 }
 
 inline void parallel_rows(int rows, int num_threads, const std::function<void(int)>& body) {
     if (rows <= 0) return;
 #ifdef __APPLE__
-    (void)num_threads;
-    dispatch_apply((size_t)rows,
+    const int nt = resolve_threads(num_threads);
+    // One chunk per worker ΓÇö fewer GCD dispatches, less overhead/energy.
+    const int chunk = std::max(1, (rows + nt - 1) / nt);
+    const int nblocks = (rows + chunk - 1) / chunk;
+    dispatch_apply((size_t)nblocks,
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-                   ^(size_t y) { body((int)y); });
+                   ^(size_t bi) {
+        int y0 = (int)bi * chunk;
+        int y1 = std::min(y0 + chunk, rows);
+        for (int y = y0; y < y1; ++y) body(y);
+    });
 #else
     int nt = resolve_threads(num_threads);
     if (nt <= 1 || rows <= 1) {

@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 //
 // RAW input/output. Two paths are provided:
 //   1. A synthetic burst generator, so the full pipeline is runnable and

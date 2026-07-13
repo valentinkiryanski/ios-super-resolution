@@ -1,4 +1,4 @@
-#include "dng_writer.h"
+﻿#include "dng_writer.h"
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -124,12 +124,12 @@ static std::vector<uint8_t> build_dng_prefix(int W, int H,
     ifd.shortv(284, 1);                // PlanarConfiguration = chunky
     ifd.shorts(339, {1, 1, 1});        // SampleFormat = unsigned int
 
-    // Crop / active area — required by iOS Photos to show non-zero dimensions.
+    // Crop / active area ΓÇö required by iOS Photos to show non-zero dimensions.
     ifd.longs(50719, {0, 0});                      // DefaultCropOrigin
     ifd.longs(50720, {(uint32_t)W, (uint32_t)H});  // DefaultCropSize
     ifd.longs(50829, {0, 0, (uint32_t)H, (uint32_t)W}); // ActiveArea
 
-    // DNG identity tags — always written so viewers (incl. iOS Photos) recognize
+    // DNG identity tags ΓÇö always written so viewers (incl. iOS Photos) recognize
     // the file as DNG, not a generic RGB TIFF.
     ifd.bytes4(50706, 1, 4, 0, 0);     // DNGVersion 1.4.0.0
     ifd.bytes4(50707, 1, 3, 0, 0);     // DNGBackwardVersion 1.3.0.0
@@ -144,7 +144,7 @@ static std::vector<uint8_t> build_dng_prefix(int W, int H,
         // Mobile re-develop color and produces a magenta cast. This matches the
         // first working build (Lightroom import OK).
         ifd.srational(50721, {1,1, 0,1, 0,1,  0,1, 1,1, 0,1,  0,1, 0,1, 1,1});
-        // Do NOT write AsShotNeutral or AnalogBalance — WB is in the pixel data.
+        // Do NOT write AsShotNeutral or AnalogBalance ΓÇö WB is in the pixel data.
     }
 
     // IFD entries must be sorted by tag.

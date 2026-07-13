@@ -3,78 +3,6 @@
 
 namespace hhsr {
 
-// Bilinear flow sampling on the tile grid with motion-edge protection.
-// If neighboring tile motions disagree strongly, fall back to nearest tile
-// to avoid blending across moving subject boundaries. Also returns a
-// consistency score in [0,1] used to downweight uncertain motion regions.
-static inline void sample_flow_edge_aware(const FlowField& flow, f32 gy, f32 gx,
-                                          f32 edge_thresh, f32& out_dx, f32& out_dy,
-                                          f32& consistency) {
-    if (flow.nx <= 0 || flow.ny <= 0) {
-        out_dx = 0.f;
-        out_dy = 0.f;
-        consistency = 0.f;
-        return;
-    }
-
-    gx = clampf(gx, 0.f, (f32)(flow.nx - 1));
-    gy = clampf(gy, 0.f, (f32)(flow.ny - 1));
-
-    int x0 = (int)std::floor(gx), y0 = (int)std::floor(gy);
-    int x1 = std::min(x0 + 1, flow.nx - 1), y1 = std::min(y0 + 1, flow.ny - 1);
-    f32 fx = gx - x0, fy = gy - y0;
-
-    f32 dx00 = flow.dx(y0, x0), dy00 = flow.dy(y0, x0);
-    f32 dx10 = flow.dx(y0, x1), dy10 = flow.dy(y0, x1);
-    f32 dx01 = flow.dx(y1, x0), dy01 = flow.dy(y1, x0);
-    f32 dx11 = flow.dx(y1, x1), dy11 = flow.dy(y1, x1);
-
-    auto diff2 = [](f32 ax, f32 ay, f32 bx, f32 by) {
-        f32 dx = ax - bx, dy = ay - by;
-        return dx * dx + dy * dy;
-    };
-
-    f32 max_diff2 = 0.f;
-    max_diff2 = std::max(max_diff2, diff2(dx00, dy00, dx10, dy10));
-    max_diff2 = std::max(max_diff2, diff2(dx00, dy00, dx01, dy01));
-    max_diff2 = std::max(max_diff2, diff2(dx00, dy00, dx11, dy11));
-    max_diff2 = std::max(max_diff2, diff2(dx10, dy10, dx01, dy01));
-    max_diff2 = std::max(max_diff2, diff2(dx10, dy10, dx11, dy11));
-    max_diff2 = std::max(max_diff2, diff2(dx01, dy01, dx11, dy11));
-
-    f32 max_diff = std::sqrt(max_diff2);
-    consistency = clampf(edge_thresh / std::max(max_diff, edge_thresh), 0.f, 1.f);
-
-    if (max_diff2 > edge_thresh * edge_thresh) {
-        int xn = (int)std::lround(gx);
-        int yn = (int)std::lround(gy);
-        xn = std::max(0, std::min(xn, flow.nx - 1));
-        yn = std::max(0, std::min(yn, flow.ny - 1));
-        out_dx = flow.dx(yn, xn);
-        out_dy = flow.dy(yn, xn);
-        return;
-    }
-
-    f32 w00 = (1.f - fx) * (1.f - fy);
-    f32 w10 = fx * (1.f - fy);
-    f32 w01 = (1.f - fx) * fy;
-    f32 w11 = fx * fy;
-    out_dx = w00 * dx00 + w10 * dx10 + w01 * dx01 + w11 * dx11;
-    out_dy = w00 * dy00 + w10 * dy10 + w01 * dy01 + w11 * dy11;
-}
-
-static inline f32 sample_scalar_bilinear(const Image& img, f32 y, f32 x) {
-    if (img.w <= 0 || img.h <= 0) return 0.f;
-    y = clampf(y, 0.f, (f32)(img.h - 1));
-    x = clampf(x, 0.f, (f32)(img.w - 1));
-    int y0 = (int)std::floor(y), x0 = (int)std::floor(x);
-    int y1 = std::min(y0 + 1, img.h - 1), x1 = std::min(x0 + 1, img.w - 1);
-    f32 fy = y - y0, fx = x - x0;
-    f32 top = img.at(y0, x0) * (1.f - fx) + img.at(y0, x1) * fx;
-    f32 bot = img.at(y1, x0) * (1.f - fx) + img.at(y1, x1) * fx;
-    return top * (1.f - fy) + bot * fy;
-}
-
 // Bilinearly interpolate the 2x2 covariance field at (kmap_i, kmap_j) and
 // return its inverse [ixx, ixy, iyy]. Returns false if degenerate.
 static inline bool interp_inv_cov(const CovField& covs, f32 kmap_i, f32 kmap_j,
@@ -102,7 +30,89 @@ static inline bool interp_inv_cov(const CovField& covs, f32 kmap_i, f32 kmap_j,
     return true;
 }
 
-// Core accumulation shared by comp and ref frames (Alg. 4 / Alg. 11).
+// merge.py denoise_power_merge / denoise_range_merge
+static f32 denoise_power_merge(f32 r_acc, f32 power_max, int max_frame_count) {
+    return (r_acc <= (f32)max_frame_count) ? power_max : 1.f;
+}
+static int denoise_range_merge(f32 r_acc, int rad_max, int max_frame_count) {
+    return (r_acc <= (f32)max_frame_count) ? rad_max : 1;
+}
+
+// Alg. 11 reference accumulation (merge.py accumulate_ref).
+static void accumulate_ref_band(const Image& ref_raw, const CovField& covs,
+                                Image& num, Image& den, int y0, const Config& cfg,
+                                const Image* acc_rob) {
+    int band_h = num.h, Ws = num.w;
+    int lr_h = ref_raw.h, lr_w = ref_raw.w;
+    int nch = cfg.bayer_mode ? 3 : 1;
+    bool iso = (cfg.kernel == KernelShape::Iso);
+    f32 scale = cfg.scale;
+    bool robustness_denoise = cfg.acc_rob_enabled && acc_rob && acc_rob->h > 0;
+
+    parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
+        int hr_i = y0 + local_i;
+        for (int hr_j = 0; hr_j < Ws; ++hr_j) {
+            f32 coarse_y = (hr_i + 0.5f) / scale;
+            f32 coarse_x = (hr_j + 0.5f) / scale;
+
+            f32 ixx = 0, ixy = 0, iyy = 0;
+            if (!iso) {
+                f32 kmap_j, kmap_i;
+                if (cfg.bayer_mode) { kmap_j = coarse_x / 2 - 0.5f; kmap_i = coarse_y / 2 - 0.5f; }
+                else                { kmap_j = coarse_x - 0.5f;     kmap_i = coarse_y - 0.5f; }
+                if (!interp_inv_cov(covs, kmap_i, kmap_j, ixx, ixy, iyy)) continue;
+            }
+
+            f32 additional_denoise_power = 1.f;
+            int rad = 1;
+            if (robustness_denoise) {
+                int ry = std::min((int)std::lround(coarse_y), acc_rob->h - 1);
+                int rx = std::min((int)std::lround(coarse_x), acc_rob->w - 1);
+                f32 local_acc_r = acc_rob->at(ry, rx);
+                additional_denoise_power = denoise_power_merge(
+                    local_acc_r, cfg.acc_rob_max_multiplier, cfg.acc_rob_max_frame_count);
+                rad = denoise_range_merge(local_acc_r, cfg.acc_rob_rad_max, cfg.acc_rob_max_frame_count);
+            }
+
+            int center_y = (int)std::lround(coarse_y);
+            int center_x = (int)std::lround(coarse_x);
+            f32 val[3] = {0, 0, 0}, acc[3] = {0, 0, 0};
+            for (int di = -rad; di <= rad; ++di) {
+                for (int dj = -rad; dj <= rad; ++dj) {
+                    int py = center_y + di, px = center_x + dj;
+                    if (!(px >= 0 && px < lr_w && py >= 0 && py < lr_h)) continue;
+                    int channel = cfg.bayer_mode ? cfg.cfa.p[py & 1][px & 1] : 0;
+                    f32 c = ref_raw.at(py, px);
+                    f32 dist_x = (f32)px - coarse_x, dist_y = (f32)py - coarse_y;
+                    f32 z;
+                    if (iso) z = 2.f * (dist_x * dist_x + dist_y * dist_y);
+                    else     z = ixx * dist_x * dist_x + 2.f * ixy * dist_x * dist_y + iyy * dist_y * dist_y;
+                    z = std::max(0.f, z) / additional_denoise_power;
+                    f32 w = std::exp(-0.5f * z);
+                    val[channel] += c * w;
+                    acc[channel] += w;
+                }
+            }
+
+            bool overwrite = false;
+            if (robustness_denoise) {
+                int ry = std::min((int)std::lround(coarse_y), acc_rob->h - 1);
+                int rx = std::min((int)std::lround(coarse_x), acc_rob->w - 1);
+                overwrite = acc_rob->at(ry, rx) < (f32)cfg.acc_rob_max_frame_count;
+            }
+            for (int ch = 0; ch < nch; ++ch) {
+                if (overwrite) {
+                    num.at(local_i, hr_j, ch) = val[ch];
+                    den.at(local_i, hr_j, ch) = acc[ch];
+                } else {
+                    num.at(local_i, hr_j, ch) += val[ch];
+                    den.at(local_i, hr_j, ch) += acc[ch];
+                }
+            }
+        }
+    });
+}
+
 // num_band/den_band cover global output rows [y0, y0 + band.h).
 static void accumulate(const Image& img, const FlowField* flow, const CovField& covs,
                        const Image* robustness, int tile_size,
@@ -112,9 +122,6 @@ static void accumulate(const Image& img, const FlowField* flow, const CovField& 
     int nch = cfg.bayer_mode ? 3 : 1;
     bool iso = (cfg.kernel == KernelShape::Iso);
     f32 scale = cfg.scale;
-    // Flow coordinates are in alignment-grey pixels. For Bayer we can align
-    // either on half-res (flow_up=2 raw px/flow px) or full-res (flow_up=1).
-    const int flow_up = (cfg.bayer_mode && cfg.align_full_res) ? 1 : (cfg.bayer_mode ? 2 : 1);
 
     parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
         int hr_i = y0 + local_i;
@@ -123,31 +130,20 @@ static void accumulate(const Image& img, const FlowField* flow, const CovField& 
             f32 lr_y = (hr_i + 0.5f) / scale;
 
             f32 flowx = 0.f, flowy = 0.f;
-            f32 flow_consistency = 1.f;
             if (flow) {
-                // Sample flow in tile coordinates (grey space). Blend only when
-                // neighboring flows are consistent to reduce visible tile seams
-                // while preserving hard motion boundaries.
-                f32 gx = (lr_x / flow_up) / tile_size;
-                f32 gy = (lr_y / flow_up) / tile_size;
-                f32 fdx = 0.f, fdy = 0.f;
-                sample_flow_edge_aware(*flow, gy, gx, cfg.r_Mt, fdx, fdy, flow_consistency);
-                // Grey-pixel displacement -> raw-pixel displacement.
-                flowx = fdx * flow_up;
-                flowy = fdy * flow_up;
+                // merge.py: px = int(lr_x // tile_size) on raw coarse coords.
+                int px = std::min((int)(lr_x / tile_size), flow->nx - 1);
+                int py = std::min((int)(lr_y / tile_size), flow->ny - 1);
+                flowx = flow->dx(py, px);
+                flowy = flow->dy(py, px);
             }
 
             f32 local_r = ref_rob;
             if (robustness) {
-                // Robustness can be stored at grey (raw/2) or raw resolution.
-                int rob_up = 1;
-                if (robustness->h > 0 && robustness->w > 0) {
-                    rob_up = std::max(1, lr_h / std::max(1, robustness->h));
-                }
-                local_r = sample_scalar_bilinear(*robustness, lr_y / rob_up, lr_x / rob_up);
+                int i_r = std::min((int)lr_y, robustness->h - 1);
+                int j_r = std::min((int)lr_x, robustness->w - 1);
+                local_r = robustness->at(i_r, j_r);
             }
-            local_r *= flow_consistency;
-            if (local_r <= 1e-4f) continue;
 
             f32 lr_mov_x = lr_x + flowx;
             f32 lr_mov_y = lr_y + flowy;
@@ -200,8 +196,9 @@ void merge_comp_band(const Image& comp_raw, const FlowField& flow, const CovFiel
 }
 
 void merge_ref_band(const Image& ref_raw, const CovField& covs,
-                    Image& num_band, Image& den_band, int y0, const Config& cfg) {
-    accumulate(ref_raw, nullptr, covs, nullptr, 1, num_band, den_band, y0, cfg, 1.f);
+                    Image& num_band, Image& den_band, int y0, const Config& cfg,
+                    const Image* acc_rob) {
+    accumulate_ref_band(ref_raw, covs, num_band, den_band, y0, cfg, acc_rob);
 }
 
 void merge_comp(const Image& comp_raw, const FlowField& flow, const CovField& covs,
@@ -211,8 +208,9 @@ void merge_comp(const Image& comp_raw, const FlowField& flow, const CovField& co
 }
 
 void merge_ref(const Image& ref_raw, const CovField& covs,
-               Image& num, Image& den, const Config& cfg) {
-    merge_ref_band(ref_raw, covs, num, den, 0, cfg);
+               Image& num, Image& den, const Config& cfg,
+               const Image* acc_rob) {
+    merge_ref_band(ref_raw, covs, num, den, 0, cfg, acc_rob);
 }
 
 } // namespace hhsr

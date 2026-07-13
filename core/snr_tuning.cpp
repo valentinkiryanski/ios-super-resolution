@@ -1,4 +1,5 @@
-#include "snr_tuning.h"
+﻿#include "snr_tuning.h"
+#include "noise_curves.h"
 
 namespace hhsr {
 
@@ -9,6 +10,7 @@ static f32 lerpf(f32 x, f32 x0, f32 x1, f32 y0, f32 y1) {
 }
 
 void tune_config_snr(const Image& ref_raw, Config& cfg) {
+    build_noise_curves(cfg);
     if (!cfg.snr_auto_tune || ref_raw.data.empty()) return;
 
     f32 sum = 0.f;
@@ -18,13 +20,13 @@ void tune_config_snr(const Image& ref_raw, Config& cfg) {
     f32 snr = (sigma > 1e-8f) ? brightness / sigma : 15.f;
     snr = clampf(snr, 6.f, 30.f);
 
-    cfg.k_detail = 0.24f;
+    cfg.k_detail = lerpf(snr, 6.f, 30.f, 0.33f, 0.25f);
     cfg.k_denoise = lerpf(snr, 6.f, 30.f, 5.0f, 3.0f);
     cfg.D_th = lerpf(snr, 6.f, 30.f, 0.81f, 0.71f);
     cfg.D_tr = lerpf(snr, 6.f, 30.f, 1.24f, 1.0f);
 
-    // Match Python reference tile sizes across pyramid levels.
-    cfg.bm_tile_sizes = {16, 16, 16, 8};
+    int Ts = (snr <= 14.f) ? 64 : (snr <= 22.f) ? 32 : 16;
+    cfg.bm_tile_sizes = {Ts, Ts, Ts, std::max(4, Ts / 2)};
 }
 
 } // namespace hhsr

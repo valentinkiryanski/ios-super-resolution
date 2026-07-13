@@ -3,81 +3,7 @@
 
 namespace hhsr {
 
-// Same edge-aware tile-flow sampling strategy as merge.
-static inline void sample_flow_edge_aware(const FlowField& flow, f32 gy, f32 gx,
-                                          f32 edge_thresh, f32& out_dx, f32& out_dy,
-                                          f32& consistency) {
-    if (flow.nx <= 0 || flow.ny <= 0) {
-        out_dx = 0.f;
-        out_dy = 0.f;
-        consistency = 0.f;
-        return;
-    }
-
-    gx = clampf(gx, 0.f, (f32)(flow.nx - 1));
-    gy = clampf(gy, 0.f, (f32)(flow.ny - 1));
-
-    int x0 = (int)std::floor(gx), y0 = (int)std::floor(gy);
-    int x1 = std::min(x0 + 1, flow.nx - 1), y1 = std::min(y0 + 1, flow.ny - 1);
-    f32 fx = gx - x0, fy = gy - y0;
-
-    f32 dx00 = flow.dx(y0, x0), dy00 = flow.dy(y0, x0);
-    f32 dx10 = flow.dx(y0, x1), dy10 = flow.dy(y0, x1);
-    f32 dx01 = flow.dx(y1, x0), dy01 = flow.dy(y1, x0);
-    f32 dx11 = flow.dx(y1, x1), dy11 = flow.dy(y1, x1);
-
-    auto diff2 = [](f32 ax, f32 ay, f32 bx, f32 by) {
-        f32 dx = ax - bx, dy = ay - by;
-        return dx * dx + dy * dy;
-    };
-
-    f32 max_diff2 = 0.f;
-    max_diff2 = std::max(max_diff2, diff2(dx00, dy00, dx10, dy10));
-    max_diff2 = std::max(max_diff2, diff2(dx00, dy00, dx01, dy01));
-    max_diff2 = std::max(max_diff2, diff2(dx00, dy00, dx11, dy11));
-    max_diff2 = std::max(max_diff2, diff2(dx10, dy10, dx01, dy01));
-    max_diff2 = std::max(max_diff2, diff2(dx10, dy10, dx11, dy11));
-    max_diff2 = std::max(max_diff2, diff2(dx01, dy01, dx11, dy11));
-
-    f32 max_diff = std::sqrt(max_diff2);
-    consistency = clampf(edge_thresh / std::max(max_diff, edge_thresh), 0.f, 1.f);
-
-    if (max_diff2 > edge_thresh * edge_thresh) {
-        int xn = (int)std::lround(gx);
-        int yn = (int)std::lround(gy);
-        xn = std::max(0, std::min(xn, flow.nx - 1));
-        yn = std::max(0, std::min(yn, flow.ny - 1));
-        out_dx = flow.dx(yn, xn);
-        out_dy = flow.dy(yn, xn);
-        return;
-    }
-
-    f32 w00 = (1.f - fx) * (1.f - fy);
-    f32 w10 = fx * (1.f - fy);
-    f32 w01 = (1.f - fx) * fy;
-    f32 w11 = fx * fy;
-    out_dx = w00 * dx00 + w10 * dx10 + w01 * dx01 + w11 * dx11;
-    out_dy = w00 * dy00 + w10 * dy10 + w01 * dy01 + w11 * dy11;
-}
-
-static inline f32 sample_tile_scalar_bilinear(const std::vector<f32>& grid, int h, int w,
-                                              f32 y, f32 x) {
-    if (w <= 0 || h <= 0) return 0.f;
-    x = clampf(x, 0.f, (f32)(w - 1));
-    y = clampf(y, 0.f, (f32)(h - 1));
-    int x0 = (int)std::floor(x), y0 = (int)std::floor(y);
-    int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
-    f32 fx = x - x0, fy = y - y0;
-
-    f32 v00 = grid[(size_t)y0 * w + x0];
-    f32 v10 = grid[(size_t)y0 * w + x1];
-    f32 v01 = grid[(size_t)y1 * w + x0];
-    f32 v11 = grid[(size_t)y1 * w + x1];
-
-    f32 top = v00 * (1.f - fx) + v10 * fx;
-    f32 bot = v01 * (1.f - fx) + v11 * fx;
-    return top * (1.f - fy) + bot * fy;
-}
+namespace {
 
 // Alg. 7: guide image at half resolution. For bayer, average the two greens
 // and keep R/B, undoing white balance. For grey mode the input is the guide.
@@ -130,16 +56,43 @@ static void local_stats_3x3(const Image& guide, Image& means, Image& vars) {
     }
 }
 
-static inline f32 bilinear(const Image& img, f32 y, f32 x, int ch) {
-    y = clampf(y, 0.f, (f32)(img.h - 1));
-    x = clampf(x, 0.f, (f32)(img.w - 1));
-    int y0 = (int)std::floor(y), x0 = (int)std::floor(x);
-    int y1 = std::min(y0 + 1, img.h - 1), x1 = std::min(x0 + 1, img.w - 1);
-    f32 fy = y - y0, fx = x - x0;
-    f32 top = img.at(y0, x0, ch) * (1 - fx) + img.at(y0, x1, ch) * fx;
-    f32 bot = img.at(y1, x0, ch) * (1 - fx) + img.at(y1, x1, ch) * fx;
-    return top * (1 - fy) + bot * fy;
+// Dogson quadratic kernel (utils_image.py) for upscale_warp_stats.
+static f32 dogson_w(f32 d) {
+    f32 ax = std::fabs(d);
+    if (ax <= 0.5f) return -2.f * ax * ax + 1.f;
+    if (ax <= 1.5f) return ax * ax - 2.5f * ax + 1.5f;
+    return 0.f;
 }
+
+// Upscale+warp guide-res stats to raw coords (robustness.py upscale_warp_stats).
+static bool dogson_sample_channels(const Image& lr, int raw_y, int raw_x,
+                                   f32 flow_x, f32 flow_y, int upscale, int nc,
+                                   f32* out) {
+    f32 lr_y = (raw_y + flow_y + 0.5f) / (f32)upscale - 0.5f;
+    f32 lr_x = (raw_x + flow_x + 0.5f) / (f32)upscale - 0.5f;
+    if (lr_y < 0.f || lr_x < 0.f || lr_y >= (f32)lr.h || lr_x >= (f32)lr.w)
+        return false;
+    int cy = (int)std::lround(lr_y), cx = (int)std::lround(lr_x);
+    for (int c = 0; c < nc; ++c) out[c] = 0.f;
+    f32 wacc = 0.f;
+    for (int i = -1; i <= 1; ++i) {
+        int yy = (int)clampf((f32)(cy + i), 0.f, (f32)(lr.h - 1));
+        f32 wy = dogson_w((f32)yy - lr_y);
+        for (int j = -1; j <= 1; ++j) {
+            int xx = (int)clampf((f32)(cx + j), 0.f, (f32)(lr.w - 1));
+            f32 w = wy * dogson_w((f32)xx - lr_x);
+            for (int c = 0; c < nc; ++c)
+                out[c] += w * lr.at(yy, xx, c);
+            wacc += w;
+        }
+    }
+    if (wacc < 1e-8f) return false;
+    f32 inv = 1.f / wacc;
+    for (int c = 0; c < nc; ++c) out[c] *= inv;
+    return true;
+}
+
+} // namespace
 
 RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
     RefStats st;
@@ -151,12 +104,10 @@ RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
 
 Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
                          const FlowField& flow, int tile_size, const Config& cfg) {
-    int gh = cfg.bayer_mode ? comp_raw.h / 2 : comp_raw.h;
-    int gw = cfg.bayer_mode ? comp_raw.w / 2 : comp_raw.w;
+    const int rh = comp_raw.h, rw = comp_raw.w;
 
     if (!cfg.robustness_enabled) {
-        // Neutral robustness of 1 everywhere, at grey resolution.
-        Image r(gh, gw, 1);
+        Image r(rh, rw, 1);
         std::fill(r.data.begin(), r.data.end(), 1.f);
         return r;
     }
@@ -164,17 +115,13 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
     Image guide = compute_guide(comp_raw, cfg);
     Image cmeans, cvars;
     local_stats_3x3(guide, cmeans, cvars);
+    (void)cvars;
     int nc = guide.c;
+    int up = cfg.bayer_mode ? 2 : 1;
 
-    // Flow tile size expressed in alignment-grey pixels.
-    int gts = std::max(1, tile_size);
-    const int guide_up = cfg.bayer_mode ? 2 : 1; // raw px per guide px
-    const int flow_up = (cfg.bayer_mode && cfg.align_full_res) ? 1 : guide_up; // raw px per flow px
-    const f32 guide_to_flow = (f32)guide_up / (f32)flow_up;
-    const f32 flow_to_guide = (f32)flow_up / (f32)guide_up;
     int tny = flow.ny, tnx = flow.nx;
 
-    // Flow-irregularity map S over the tile grid (Alg. 6 penalty).
+    // Flow-irregularity map S over the tile grid (paper ┬º5.2.3, Alg. 6).
     std::vector<f32> S((size_t)tny * tnx, cfg.r_s2);
     for (int ty = 0; ty < tny; ++ty) {
         for (int tx = 0; tx < tnx; ++tx) {
@@ -189,65 +136,71 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
                 }
             }
             f32 d0 = mxx - mnx, d1 = mxy - mny;
-            S[(size_t)ty * tnx + tx] = (d0 * d0 + d1 * d1 > cfg.r_Mt * cfg.r_Mt) ? cfg.r_s1 : cfg.r_s2;
+            S[(size_t)ty * tnx + tx] =
+                (d0 * d0 + d1 * d1 > cfg.r_Mt * cfg.r_Mt) ? cfg.r_s1 : cfg.r_s2;
         }
     }
 
-    // R at grey resolution.
-    Image R(gh, gw, 1);
-    parallel_rows(gh, cfg.num_threads, [&](int y) {
-        for (int x = 0; x < gw; ++x) {
-            f32 tgx = ((f32)x * guide_to_flow) / gts;
-            f32 tgy = ((f32)y * guide_to_flow) / gts;
-            f32 fx = 0.f, fy = 0.f;
-            f32 flow_consistency = 1.f;
-            sample_flow_edge_aware(flow, tgy, tgx, cfg.r_Mt, fx, fy, flow_consistency);
+    // R at raw resolution (paper ┬º5.2; merge indexes per raw pixel).
+    Image R(rh, rw, 1);
+    parallel_rows(rh, cfg.num_threads, [&](int y) {
+        int ty = std::min(y / std::max(1, tile_size), tny - 1);
+        for (int x = 0; x < rw; ++x) {
+            int tx = std::min(x / std::max(1, tile_size), tnx - 1);
+            f32 fx = flow.dx(ty, tx), fy = flow.dy(ty, tx);
 
             f32 d_sq = 0.f, sigma_sq = 0.f;
+            f32 rm[3], rs[3], cm[3];
+            if (!dogson_sample_channels(ref_stats.means, y, x, 0.f, 0.f, up, nc, rm) ||
+                !dogson_sample_channels(ref_stats.stds, y, x, 0.f, 0.f, up, nc, rs) ||
+                !dogson_sample_channels(cmeans, y, x, fx, fy, up, nc, cm)) {
+                R.at(y, x) = 0.f;
+                continue;
+            }
             for (int c = 0; c < nc; ++c) {
-                f32 rm = ref_stats.means.at(std::min(y, ref_stats.means.h - 1),
-                                            std::min(x, ref_stats.means.w - 1), c);
-                f32 cm = bilinear(cmeans, y + fy * flow_to_guide, x + fx * flow_to_guide, c);
-                f32 dp = std::fabs(rm - cm);
+                f32 dp = std::fabs(rm[c] - cm[c]);
 
-                // Noise model: sigma^2 = alpha*I + beta (affine). This replaces
-                // the Monte-Carlo std/diff curves of the reference with a direct
-                // evaluation (documented approximation).
-                f32 brightness = clampf(rm, 0.f, 1.f);
-                f32 sigma_t_sq = std::max(cfg.alpha * brightness + cfg.beta, 1e-8f);
-                f32 d_t_sq = sigma_t_sq;
+                f32 brightness = clampf(rm[c], 0.f, 1.f);
+                f32 sigma_t_sq, d_t_sq;
+                if (cfg.noise_curves_ready && cfg.noise_std_curve.size() > 1) {
+                    int id_noise = (int)std::lround(1000.f * brightness);
+                    id_noise = std::clamp(id_noise, 0, (int)cfg.noise_std_curve.size() - 1);
+                    f32 sigma_t = cfg.noise_std_curve[(size_t)id_noise];
+                    f32 d_t = cfg.noise_diff_curve[(size_t)id_noise];
+                    sigma_t_sq = sigma_t * sigma_t;
+                    d_t_sq = d_t * d_t;
+                } else {
+                    sigma_t_sq = std::max(cfg.alpha * brightness + cfg.beta, 1e-8f);
+                    d_t_sq = sigma_t_sq;
+                }
 
-                f32 sigma_p_sq = ref_stats.stds.at(std::min(y, ref_stats.stds.h - 1),
-                                                   std::min(x, ref_stats.stds.w - 1), c);
-                sigma_sq += std::max(sigma_p_sq, sigma_t_sq);
+                sigma_sq += std::max(rs[c], sigma_t_sq);
 
                 f32 dp_sq = dp * dp;
                 f32 shrink = dp_sq / (dp_sq + d_t_sq);
                 d_sq += dp_sq * shrink * shrink;
             }
-            f32 s = sample_tile_scalar_bilinear(S, tny, tnx, tgy, tgx);
-            f32 gate = s * flow_consistency;
-            R.at(y, x) = clampf(gate * std::exp(-d_sq / std::max(sigma_sq, 1e-8f)) - cfg.r_t, 0.f, 1.f);
+            f32 s = S[(size_t)ty * tnx + tx];
+            R.at(y, x) = clampf(s * std::exp(-d_sq / std::max(sigma_sq, 1e-8f)) - cfg.r_t, 0.f, 1.f);
         }
     });
 
-    // Alg. 9: 5x5 local minimum. Returned at grey resolution; merge indexes it
-    // in grey coordinates (raw / up), which halves its memory footprint.
-    Image r_grey(gh, gw, 1);
-    for (int y = 0; y < gh; ++y) {
-        for (int x = 0; x < gw; ++x) {
+    // Alg. 9: 5x5 local minimum at raw resolution.
+    Image r(rh, rw, 1);
+    parallel_rows(rh, cfg.num_threads, [&](int y) {
+        for (int x = 0; x < rw; ++x) {
             f32 mn = 1e30f;
             for (int i = -2; i <= 2; ++i) {
-                int yy = (int)clampf((f32)(y + i), 0.f, (f32)(gh - 1));
+                int yy = (int)clampf((f32)(y + i), 0.f, (f32)(rh - 1));
                 for (int j = -2; j <= 2; ++j) {
-                    int xx = (int)clampf((f32)(x + j), 0.f, (f32)(gw - 1));
+                    int xx = (int)clampf((f32)(x + j), 0.f, (f32)(rw - 1));
                     mn = std::min(mn, R.at(yy, xx));
                 }
             }
-            r_grey.at(y, x) = mn;
+            r.at(y, x) = mn;
         }
-    }
-    return r_grey;
+    });
+    return r;
 }
 
 } // namespace hhsr
