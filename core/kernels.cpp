@@ -1,4 +1,4 @@
-﻿#include "stages.h"
+#include "stages.h"
 #include "parallel.h"
 #include "linalg.h"
 
@@ -17,8 +17,8 @@ static Image apply_gat(const Image& img, f32 alpha, f32 beta) {
 
 // Alg. 5 helpers: eigenvalue -> anisotropy A and detail factor D -> k1, k2.
 static void compute_k(f32 l1, f32 l2, f32& k1, f32& k2, const Config& cfg) {
-    f32 sum = l1 + l2;
-    f32 A = 1.f + std::sqrt(std::max((l1 - l2) / (sum == 0.f ? 1e-12f : sum), 0.f));
+    // Keep Python behavior exactly, including NaN propagation when (l1+l2)==0.
+    f32 A = 1.f + std::sqrt((l1 - l2) / (l1 + l2));
     f32 D = clampf(1.f - std::sqrt(std::max(l1, 0.f)) / cfg.D_tr + cfg.D_th, 0.f, 1.f);
 
     f32 kk1, kk2;

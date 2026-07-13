@@ -1,10 +1,9 @@
-﻿#pragma once
+#pragma once
 //
 // Declarations for each pipeline stage, mirroring the modules of the Python
 // reference (grey/pyramid, alignment, robustness, kernels, merge).
 //
 #include "types.h"
-#include "fft_util.h"
 #include <vector>
 
 namespace hhsr {
@@ -13,15 +12,8 @@ namespace hhsr {
 // Bayer -> grey by averaging each 2x2 quad (the "decimate" method). Output is
 // half-resolution in each axis. For grey_mode the input is returned as-is.
 Image compute_grey_decimate(const Image& raw, bool bayer_mode);
-
-// Full-res low-pass grey for alignment (paper FFT-grey approximation).
-Image compute_grey_align(const Image& raw, bool bayer_mode, int num_threads = 0);
-
-// Circular pad (right/bottom) so tile grids divide evenly (alignment.py).
-Image pad_grey_circular(const Image& grey, int tile_size);
-
-// Pad grey to an exact size with circular wrap (moving frame vs ref pyramid).
-void pad_grey_to_size(const Image& grey, int target_h, int target_w, Image& out);
+// Full-resolution low-pass grey used for alignment to reduce Bayer zippering.
+Image compute_grey_align(const Image& raw, bool bayer_mode, int num_threads);
 
 // Coarse-to-fine Gaussian pyramid. levels[0] is the finest (== input).
 struct Pyramid { std::vector<Image> levels; std::vector<int> abs_factors; };
@@ -29,45 +21,15 @@ Pyramid build_pyramid(const Image& grey, const std::vector<int>& factors);
 
 // Central-difference gradients of a grey image -> [h-? , w-?, 2] packed image.
 Image compute_gradients(const Image& grey);
-
-// Sobel gradients with same-size output (ICA.py init_ica).
-void compute_gradients_sobel_same(const Image& grey, Image& gradx, Image& grady);
-
-// Per-tile Hessian from Sobel gradients.
-TileHessian compute_tile_hessian(const Image& gradx, const Image& grady, int tile_size,
-                                 int num_threads);
+// Sobel-style gradients with same-size output (ICA alignment parity).
+Image compute_gradients_sobel(const Image& grey);
 
 // Separable Gaussian blur (used for robustness guide + optional smoothing).
 Image gaussian_blur(const Image& src, float sigma);
 
 // ---- align.cpp ----------------------------------------------------------
-// Reference-side alignment prep (Alg. 2 init). Caches pyramid, per-level
-// Hessians/Sobel gradients, and ref tile FFTs for L2 levels (computed once).
-struct AlignmentRef {
-    Pyramid pyramid;
-    std::vector<TileHessian> hessians; // index matches pyramid.levels (0 = finest)
-    std::vector<Image> gradx_levels;
-    std::vector<Image> grady_levels;
-    std::vector<std::vector<std::vector<c64>>> ref_l2_ffts; // [level][tile], empty if L1
-    int finest_tile_size = 16;
-    bool full_res_grey = false; // true only when align grey matches raw resolution
-};
-
-AlignmentRef init_alignment(const Image& ref_grey, const Config& cfg);
-
-// Full Alg. 2 registration for one comparison frame.
-FlowField align_frame(const AlignmentRef& aref, const Image& moving_grey, const Config& cfg);
-
-// FFT L2 block matching for one pyramid level (block_matching.py).
-void precompute_ref_l2_ffts(const Image& ref_lvl, int tile_size, int search_radius,
-                            std::vector<std::vector<c64>>& out, int num_threads);
-
-void block_match_l2_fft(const Image& ref_lvl, const Image& moving_lvl,
-                        FlowField& flow, int tile_size, int search_radius,
-                        int num_threads,
-                        const std::vector<std::vector<c64>>* ref_fft_cache = nullptr);
-
-// Legacy whole-pyramid entry (in-memory pipeline).
+// Full Alg. 2 registration: multi-scale block matching + ICA refinement.
+// Returns per-tile flow at the finest tile grid (tile_size = tile_sizes[0]).
 FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
                 const Image& moving_grey, const Config& cfg,
                 int tile_size);
@@ -95,7 +57,7 @@ void merge_comp_band(const Image& comp_raw, const FlowField& flow, const CovFiel
 
 void merge_ref_band(const Image& ref_raw, const CovField& covs,
                     Image& num_band, Image& den_band, int y0, const Config& cfg,
-                    const Image* acc_rob = nullptr);
+                    const Image* accumulated_robustness = nullptr);
 
 // Whole-image convenience wrappers (num/den are full [Hs, Ws, nch]).
 void merge_comp(const Image& comp_raw, const FlowField& flow, const CovField& covs,
@@ -103,6 +65,6 @@ void merge_comp(const Image& comp_raw, const FlowField& flow, const CovField& co
                 Image& num, Image& den, const Config& cfg);
 void merge_ref(const Image& ref_raw, const CovField& covs,
                Image& num, Image& den, const Config& cfg,
-               const Image* acc_rob = nullptr);
+               const Image* accumulated_robustness = nullptr);
 
 } // namespace hhsr

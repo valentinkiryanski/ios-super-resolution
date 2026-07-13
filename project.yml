@@ -27,7 +27,6 @@ settings:
     # LibRaw emits many benign warnings; don't fail the build on them.
     OTHER_CFLAGS: "-w"
     OTHER_CPLUSPLUSFLAGS: "-w"
-    OTHER_LDFLAGS: "-framework Accelerate -framework Metal"
 
 targets:
   HandheldSRCamera:
@@ -42,9 +41,6 @@ targets:
         includes:
           - "grey_pyramid.cpp"
           - "align.cpp"
-          - "fft.cpp"
-          - "fft_util.cpp"
-          - "noise_curves.cpp"
           - "robustness.cpp"
           - "kernels.cpp"
           - "merge.cpp"
@@ -53,7 +49,6 @@ targets:
           - "raw_io.cpp"
           - "dng_writer.cpp"
           - "snr_tuning.cpp"
-          - "metal/metal_backend.mm"
       # LibRaw (fetched by scripts/fetch_libraw.sh before generating).
       # Exclude the *_ph.cpp aggregator units — they re-include the split
       # implementations and cause duplicate-symbol link errors.

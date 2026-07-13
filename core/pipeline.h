@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 //
 // Top-level pipeline entry point, mirroring super_resolution.py:main()/process().
 //
@@ -22,7 +22,7 @@ struct FrameData {
 // Runs the full Handheld MFSR pipeline on a burst of raw Bayer frames.
 //   burst[0]  is the reference frame J_1 (all frames same size, normalized 0..1).
 // Returns an RGB image [Hs, Ws, 3] (or [Hs, Ws, 1] in grey mode), NO post-processing.
-// Holds the full output in memory ΓÇö use for small/synthetic inputs.
+// Holds the full output in memory — use for small/synthetic inputs.
 Image process_burst(const std::vector<Image>& burst, const Config& cfg,
                     const ProgressFn& progress = nullptr);
 
@@ -35,7 +35,7 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
                            int maxPreviewDim = 1536);
 
 // Low-memory mobile path: reads frames from disk one at a time, caches per-frame
-// analysis to temp files, streams the output DNG. Peak RAM Γëê 1 ref + 1 comp frame.
+// analysis to temp files, streams the output DNG. Peak RAM ≈ 1 ref + 1 comp frame.
 Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Config& cfg,
                                  const std::string& dng_path, const ProgressFn& progress,
                                  int maxPreviewDim = 512);

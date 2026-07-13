@@ -59,7 +59,7 @@ static UIImage* UIImageFromPreview(const Image& preview) {
     cfg.input_crop_factor = std::max(1, cropFactor);
     cfg.bayer_mode = true;
     cfg.bake_srgb = false;   // linear camera RGB in DNG; WB applied only for in-app preview
-    cfg.use_metal = false;
+    cfg.use_gpu = false;
     cfg.num_threads = 0;     // all CPU cores during active processing
 
     ProgressFn cb = nullptr;

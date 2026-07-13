@@ -191,13 +191,18 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
     const int tile_size = work.bm_tile_sizes.empty() ? 16 : work.bm_tile_sizes[0];
     const int nch = work.bayer_mode ? 3 : 1;
 
-    report("Reference: grey + alignment prep", 0.05f);
-    Image ref_grey = compute_grey_align(ref, work.bayer_mode, work.num_threads);
+    report("Reference: grey + pyramid", 0.05f);
+    Image ref_grey = work.align_full_res
+        ? compute_grey_align(ref, work.bayer_mode, work.num_threads)
+        : compute_grey_decimate(ref, work.bayer_mode);
+    Pyramid ref_pyr = build_pyramid(ref_grey, work.bm_factors);
     RefStats ref_stats = init_robustness(ref, work);
     CovField ref_covs = estimate_kernels(ref, work);
+    Image accumulated_r;
+    if (work.accumulated_robustness_enabled) accumulated_r = Image(ref.h, ref.w, 1);
+
+    // Reference Bayer not needed during comparison analysis — reload for merge pass.
     ref = Image();
-    AlignmentRef align_ref = init_alignment(ref_grey, work);
-    align_ref.full_res_grey = work.bayer_mode;
 
     fs::path cache = fs::path(dng_path).parent_path() /
                      (fs::path(dng_path).stem().string() + "_cache");
@@ -214,9 +219,14 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
         Image comp = load_raw_frame(paths[k], work, false, ref_h, ref_w);
         if (comp.h <= 0) continue;
 
-        Image comp_grey = compute_grey_align(comp, work.bayer_mode, work.num_threads);
-        FlowField flow = align_frame(align_ref, comp_grey, work);
+        Image comp_grey = work.align_full_res
+            ? compute_grey_align(comp, work.bayer_mode, work.num_threads)
+            : compute_grey_decimate(comp, work.bayer_mode);
+        FlowField flow = align(ref_pyr, ref_grey, comp_grey, work, tile_size);
         Image rob = compute_robustness(comp, ref_stats, flow, tile_size, work);
+        if (work.accumulated_robustness_enabled && rob.h == accumulated_r.h && rob.w == accumulated_r.w) {
+            for (size_t i = 0; i < accumulated_r.data.size(); ++i) accumulated_r.data[i] += rob.data[i];
+        }
         CovField covs = estimate_kernels(comp, work);
 
         std::string idx = std::to_string(k);
@@ -241,8 +251,9 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
         return Image();
     }
 
+    // Release reference-side helpers not needed during merge.
     ref_grey = Image();
-    align_ref = AlignmentRef();
+    ref_pyr = Pyramid();
     ref_stats = RefStats();
 
     report("Loading frames for merge", 0.44f);
@@ -255,7 +266,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
 
     std::vector<CachedCompFrame> cached;
     std::vector<CachedCompMeta> cached_meta;
-    const bool stream_comp_raw = (n - 1) > 4; // 6+ frames: stream raw from disk
+    const bool stream_comp_raw = (n - 1) > 4; // 6+ frames: stream; ≤5 uses fast preload
 
     if (stream_comp_raw) {
         cached_meta.reserve(n - 1);
@@ -326,7 +337,8 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
                                 num_band, den_band, y0, work);
         }
 
-        merge_ref_band(ref, ref_covs, num_band, den_band, y0, work);
+        merge_ref_band(ref, ref_covs, num_band, den_band, y0, work,
+                       work.accumulated_robustness_enabled ? &accumulated_r : nullptr);
 
         encode_band_rows(num_band, den_band, y0, bh, work, nch, preview, pscale, ph, pw, Ws, row16);
         writer.write_rows(row16.data(), bh);

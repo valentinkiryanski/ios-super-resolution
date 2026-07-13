@@ -1,6 +1,8 @@
-﻿#include "pipeline.h"
+#include "pipeline.h"
 #include "stages.h"
 #include "dng_writer.h"
+#include "noise_curves.h"
+#include "snr_tuning.h"
 #include <vector>
 
 #ifdef HHSR_USE_VULKAN
@@ -14,42 +16,54 @@ Image process_burst(const std::vector<Image>& burst, const Config& cfg,
     if (burst.empty()) return Image();
     const Image& ref = burst[0];
     int n = (int)burst.size();
+    Config work = cfg;
+    tune_config_snr(ref, work);
+    if (!work.noise_curves_ready) build_noise_curves(work);
 
-    int tile_size = cfg.bm_tile_sizes.empty() ? 16 : cfg.bm_tile_sizes[0];
+    int tile_size = work.bm_tile_sizes.empty() ? 16 : work.bm_tile_sizes[0];
 
     auto report = [&](const std::string& s, float f) { if (progress) progress(s, f); };
 
     // --- Reference-frame precomputation (Alg. 1 setup) ---
-    report("Reference: grey + alignment prep", 0.02f);
-    Image ref_grey = compute_grey_align(ref, cfg.bayer_mode, cfg.num_threads);
-    AlignmentRef align_ref = init_alignment(ref_grey, cfg);
-    align_ref.full_res_grey = cfg.bayer_mode;
+    report("Reference: grey + pyramid", 0.02f);
+    Image ref_grey = work.align_full_res
+        ? compute_grey_align(ref, work.bayer_mode, work.num_threads)
+        : compute_grey_decimate(ref, work.bayer_mode);
+    Pyramid ref_pyr = build_pyramid(ref_grey, work.bm_factors);
 
     report("Reference: local stats", 0.05f);
-    RefStats ref_stats = init_robustness(ref, cfg);
+    RefStats ref_stats = init_robustness(ref, work);
 
-    int Hs = (int)std::lround(cfg.scale * ref.h);
-    int Ws = (int)std::lround(cfg.scale * ref.w);
-    int nch = cfg.bayer_mode ? 3 : 1;
+    int Hs = (int)std::lround(work.scale * ref.h);
+    int Ws = (int)std::lround(work.scale * ref.w);
+    int nch = work.bayer_mode ? 3 : 1;
     Image num(Hs, Ws, nch), den(Hs, Ws, nch);
+    Image accumulated_r;
+    if (work.accumulated_robustness_enabled) accumulated_r = Image(ref.h, ref.w, 1);
 
     // --- Accumulate each comparison frame J_2..J_N ---
     for (int k = 1; k < n; ++k) {
         float base = 0.05f + 0.85f * (float)(k - 1) / std::max(1, n - 1);
         report("Frame " + std::to_string(k + 1) + ": align", base);
         const Image& comp = burst[k];
-        Image comp_grey = compute_grey_align(comp, cfg.bayer_mode, cfg.num_threads);
+        Image comp_grey = work.align_full_res
+            ? compute_grey_align(comp, work.bayer_mode, work.num_threads)
+            : compute_grey_decimate(comp, work.bayer_mode);
 
-        FlowField flow = align_frame(align_ref, comp_grey, cfg);
-        Image rob = compute_robustness(comp, ref_stats, flow, tile_size, cfg);
-        CovField covs = estimate_kernels(comp, cfg);
-        merge_comp(comp, flow, covs, rob, tile_size, num, den, cfg);
+        FlowField flow = align(ref_pyr, ref_grey, comp_grey, work, tile_size);
+        Image rob = compute_robustness(comp, ref_stats, flow, tile_size, work);
+        if (work.accumulated_robustness_enabled && rob.h == accumulated_r.h && rob.w == accumulated_r.w) {
+            for (size_t i = 0; i < accumulated_r.data.size(); ++i) accumulated_r.data[i] += rob.data[i];
+        }
+        CovField covs = estimate_kernels(comp, work);
+        merge_comp(comp, flow, covs, rob, tile_size, num, den, work);
     }
 
     // --- Merge the reference frame itself (Alg. 11) ---
     report("Reference: merge", 0.92f);
-    CovField ref_covs = estimate_kernels(ref, cfg);
-    merge_ref(ref, ref_covs, num, den, cfg);
+    CovField ref_covs = estimate_kernels(ref, work);
+    merge_ref(ref, ref_covs, num, den, work,
+              work.accumulated_robustness_enabled ? &accumulated_r : nullptr);
 
     // --- Normalize num/den (and apply white balance for bayer) ---
     report("Normalizing", 0.96f);
@@ -60,7 +74,7 @@ Image process_burst(const std::vector<Image>& burst, const Config& cfg,
                 size_t i = ((size_t)y * Ws + x) * nch + ch;
                 f32 d = den.data[i];
                 f32 v = (d > 1e-8f) ? num.data[i] / d : 0.f;
-                if (cfg.bayer_mode) v *= cfg.white_balance[ch]; // green-normalized gains
+                if (work.bayer_mode) v *= work.white_balance[ch]; // green-normalized gains
                 out.data[i] = v;
             }
         }
@@ -74,48 +88,60 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
     if (burst.empty()) return Image();
     const Image& ref = burst[0];
     int n = (int)burst.size();
-    int tile_size = cfg.bm_tile_sizes.empty() ? 16 : cfg.bm_tile_sizes[0];
-    int nch = cfg.bayer_mode ? 3 : 1;
+    Config work = cfg;
+    tune_config_snr(ref, work);
+    if (!work.noise_curves_ready) build_noise_curves(work);
+    int tile_size = work.bm_tile_sizes.empty() ? 16 : work.bm_tile_sizes[0];
+    int nch = work.bayer_mode ? 3 : 1;
     auto report = [&](const std::string& s, float f) { if (progress) progress(s, f); };
 
     // --- Reference precomputation ---
-    report("Reference: grey + alignment prep", 0.02f);
-    Image ref_grey = compute_grey_align(ref, cfg.bayer_mode, cfg.num_threads);
-    AlignmentRef align_ref = init_alignment(ref_grey, cfg);
-    align_ref.full_res_grey = cfg.bayer_mode;
-    RefStats ref_stats = init_robustness(ref, cfg);
-    CovField ref_covs = estimate_kernels(ref, cfg);
+    report("Reference: grey + pyramid", 0.02f);
+    Image ref_grey = work.align_full_res
+        ? compute_grey_align(ref, work.bayer_mode, work.num_threads)
+        : compute_grey_decimate(ref, work.bayer_mode);
+    Pyramid ref_pyr = build_pyramid(ref_grey, work.bm_factors);
+    RefStats ref_stats = init_robustness(ref, work);
+    CovField ref_covs = estimate_kernels(ref, work);
 
     // --- Precompute per comparison frame (align + robustness + kernels) ---
     std::vector<FrameData> frames(n - 1);
+    Image accumulated_r;
+    if (work.accumulated_robustness_enabled) accumulated_r = Image(ref.h, ref.w, 1);
     for (int k = 1; k < n; ++k) {
         report("Frame " + std::to_string(k + 1) + ": analyze",
                0.03f + 0.50f * (float)(k - 1) / std::max(1, n - 1));
-        Image comp_grey = compute_grey_align(burst[k], cfg.bayer_mode, cfg.num_threads);
+        Image comp_grey = work.align_full_res
+            ? compute_grey_align(burst[k], work.bayer_mode, work.num_threads)
+            : compute_grey_decimate(burst[k], work.bayer_mode);
         FrameData& fd = frames[k - 1];
-        fd.flow = align_frame(align_ref, comp_grey, cfg);
-        fd.robustness = compute_robustness(burst[k], ref_stats, fd.flow, tile_size, cfg);
-        fd.covs = estimate_kernels(burst[k], cfg);
+        fd.flow = align(ref_pyr, ref_grey, comp_grey, work, tile_size);
+        fd.robustness = compute_robustness(burst[k], ref_stats, fd.flow, tile_size, work);
+        if (work.accumulated_robustness_enabled &&
+            fd.robustness.h == accumulated_r.h && fd.robustness.w == accumulated_r.w) {
+            for (size_t i = 0; i < accumulated_r.data.size(); ++i) accumulated_r.data[i] += fd.robustness.data[i];
+        }
+        fd.covs = estimate_kernels(burst[k], work);
     }
 
-    int Hs = (int)std::lround(cfg.scale * ref.h);
-    int Ws = (int)std::lround(cfg.scale * ref.w);
+    int Hs = (int)std::lround(work.scale * ref.h);
+    int Ws = (int)std::lround(work.scale * ref.w);
 
     // Optional Vulkan GPU acceleration for the merge stage.
     bool gpu_active = false;
 #ifdef HHSR_USE_VULKAN
     GpuMerger gpu;
-    if (cfg.use_metal && gpu.init() && gpu.upload_frames(burst, frames, ref_covs, cfg)) {
+    if (work.use_gpu && gpu.init() && gpu.upload_frames(burst, frames, ref_covs, work)) {
         gpu_active = true;
         report("GPU merge enabled", 0.54f);
     }
 #endif
 
     DngStreamWriter writer;
-    if (!writer.open(dng_path, Ws, Hs, "HandheldSR-x2", cfg.orientation,
-                     cfg.has_color_matrix ? cfg.color_matrix : nullptr,
-                     cfg.bayer_mode ? cfg.white_balance : nullptr,
-                     cfg.bake_srgb)) {
+    if (!writer.open(dng_path, Ws, Hs, "HandheldSR-x2", work.orientation,
+                     work.has_color_matrix ? work.color_matrix : nullptr,
+                     work.bayer_mode ? work.white_balance : nullptr,
+                     work.bake_srgb)) {
         report("Error: cannot open output DNG", 1.0f);
         return Image();
     }
@@ -138,15 +164,16 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
 
         bool merged_on_gpu = false;
 #ifdef HHSR_USE_VULKAN
-        if (gpu_active) merged_on_gpu = gpu.merge_band(y0, num_band, den_band, tile_size, cfg);
+        if (gpu_active) merged_on_gpu = gpu.merge_band(y0, num_band, den_band, tile_size, work);
 #endif
         if (!merged_on_gpu) {
             for (int k = 1; k < n; ++k) {
                 const FrameData& fd = frames[k - 1];
                 merge_comp_band(burst[k], fd.flow, fd.covs, fd.robustness, tile_size,
-                                num_band, den_band, y0, cfg);
+                                num_band, den_band, y0, work);
             }
-            merge_ref_band(ref, ref_covs, num_band, den_band, y0, cfg);
+            merge_ref_band(ref, ref_covs, num_band, den_band, y0, work,
+                           work.accumulated_robustness_enabled ? &accumulated_r : nullptr);
         }
 
         auto to_srgb = [](f32 v) {
@@ -165,12 +192,12 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
                     cn[ch] = (d > 1e-8f) ? num_band.at(i, x, ch) / d : 0.f;
                 }
                 f32 outc[3];
-                if (cfg.bake_srgb && nch >= 3) {
+                if (work.bake_srgb && nch >= 3) {
                     // White balance, then camera-RGB -> linear sRGB matrix.
-                    f32 wr = cn[0] * cfg.white_balance[0];
-                    f32 wg = cn[1] * cfg.white_balance[1];
-                    f32 wb = cn[2] * cfg.white_balance[2];
-                    const f32* m = cfg.cam_to_srgb; // identity if unknown
+                    f32 wr = cn[0] * work.white_balance[0];
+                    f32 wg = cn[1] * work.white_balance[1];
+                    f32 wb = cn[2] * work.white_balance[2];
+                    const f32* m = work.cam_to_srgb; // identity if unknown
                     outc[0] = m[0] * wr + m[1] * wg + m[2] * wb;
                     outc[1] = m[3] * wr + m[4] * wg + m[5] * wb;
                     outc[2] = m[6] * wr + m[7] * wg + m[8] * wb;
@@ -180,7 +207,7 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
                     outc[0] = outc[1] = outc[2] = cn[0];
                 }
                 for (int k = 0; k < 3; ++k) {
-                    f32 v = cfg.bake_srgb ? to_srgb(outc[k]) : clampf(outc[k], 0.f, 1.f);
+                    f32 v = work.bake_srgb ? to_srgb(outc[k]) : clampf(outc[k], 0.f, 1.f);
                     row16[base + k] = (uint16_t)(v * 65535.f + 0.5f);
                     if (k == 0) preview.at(py, std::min(pw - 1, (int)(x * pscale)), 0) = v;
                     else if (k == 1) preview.at(py, std::min(pw - 1, (int)(x * pscale)), 1) = v;
