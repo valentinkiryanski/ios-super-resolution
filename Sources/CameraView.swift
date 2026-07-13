@@ -184,16 +184,13 @@ struct CameraView: View {
     private var backLensPicker: some View {
         HStack(spacing: 18) {
             if cam.availableCameras.contains(.ultraWide) {
-                lensChip(title: "0.5×", selected: cam.lensZoomMode == .ultraWide) {
-                    cam.setLensZoom(.ultraWide)
+                lensChip(title: "0.5×", selected: cam.cameraSelection == .ultraWide) {
+                    cam.setCamera(.ultraWide)
                 }
             }
             if cam.availableCameras.contains(.wide) {
-                lensChip(title: "1×", selected: cam.lensZoomMode == .wide1x) {
-                    cam.setLensZoom(.wide1x)
-                }
-                lensChip(title: "2×", selected: cam.lensZoomMode == .wide2x) {
-                    cam.setLensZoom(.wide2x)
+                lensChip(title: "1×", selected: cam.cameraSelection == .wide) {
+                    cam.setCamera(.wide)
                 }
             }
         }
@@ -268,7 +265,7 @@ struct CameraView: View {
     }
 
     private var galleryButton: some View {
-        Button(action: { if cam.lastThumbnail != nil && !cam.isBusy { showViewer = true } }) {
+        Button(action: { if cam.lastSavedURL != nil && !cam.isBusy { showViewer = true } }) {
             ZStack {
                 Group {
                     if let thumb = cam.lastThumbnail {
@@ -298,7 +295,7 @@ struct CameraView: View {
                 }
             }
         }
-        .disabled(cam.isBusy && cam.lastThumbnail == nil)
+        .disabled(cam.isBusy && cam.lastSavedURL == nil)
     }
 
     // MARK: - Sheets

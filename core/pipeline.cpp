@@ -21,8 +21,8 @@ Image process_burst(const std::vector<Image>& burst, const Config& cfg,
 
     // --- Reference-frame precomputation (Alg. 1 setup) ---
     report("Reference: grey + pyramid", 0.02f);
-    Image ref_grey = compute_alignment_guide(ref, cfg);
-    AlignmentRef align_ref = init_alignment(ref_grey, cfg, tile_size);
+    Image ref_grey = compute_grey_decimate(ref, cfg.bayer_mode);
+    Pyramid ref_pyr = build_pyramid(ref_grey, cfg.bm_factors);
 
     report("Reference: local stats", 0.05f);
     RefStats ref_stats = init_robustness(ref, cfg);
@@ -37,9 +37,9 @@ Image process_burst(const std::vector<Image>& burst, const Config& cfg,
         float base = 0.05f + 0.85f * (float)(k - 1) / std::max(1, n - 1);
         report("Frame " + std::to_string(k + 1) + ": align", base);
         const Image& comp = burst[k];
-        Image comp_grey = compute_alignment_guide(comp, cfg);
+        Image comp_grey = compute_grey_decimate(comp, cfg.bayer_mode);
 
-        FlowField flow = align_frame(align_ref, comp_grey, cfg);
+        FlowField flow = align(ref_pyr, ref_grey, comp_grey, cfg, tile_size);
         Image rob = compute_robustness(comp, ref_stats, flow, tile_size, cfg);
         CovField covs = estimate_kernels(comp, cfg);
         merge_comp(comp, flow, covs, rob, tile_size, num, den, cfg);
@@ -79,8 +79,8 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
 
     // --- Reference precomputation ---
     report("Reference: grey + pyramid", 0.02f);
-    Image ref_grey = compute_alignment_guide(ref, cfg);
-    AlignmentRef align_ref = init_alignment(ref_grey, cfg, tile_size);
+    Image ref_grey = compute_grey_decimate(ref, cfg.bayer_mode);
+    Pyramid ref_pyr = build_pyramid(ref_grey, cfg.bm_factors);
     RefStats ref_stats = init_robustness(ref, cfg);
     CovField ref_covs = estimate_kernels(ref, cfg);
 
@@ -89,9 +89,9 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
     for (int k = 1; k < n; ++k) {
         report("Frame " + std::to_string(k + 1) + ": analyze",
                0.03f + 0.50f * (float)(k - 1) / std::max(1, n - 1));
-        Image comp_grey = compute_alignment_guide(burst[k], cfg);
+        Image comp_grey = compute_grey_decimate(burst[k], cfg.bayer_mode);
         FrameData& fd = frames[k - 1];
-        fd.flow = align_frame(align_ref, comp_grey, cfg);
+        fd.flow = align(ref_pyr, ref_grey, comp_grey, cfg, tile_size);
         fd.robustness = compute_robustness(burst[k], ref_stats, fd.flow, tile_size, cfg);
         fd.covs = estimate_kernels(burst[k], cfg);
     }

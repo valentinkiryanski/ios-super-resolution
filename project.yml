@@ -49,11 +49,6 @@ targets:
           - "raw_io.cpp"
           - "dng_writer.cpp"
           - "snr_tuning.cpp"
-          - "fft_block_matching.cpp"
-          - "noise_model.cpp"
-          - "color_matrix.cpp"
-          - "postprocess.cpp"
-          - "parallel.cpp"
       # LibRaw (fetched by scripts/fetch_libraw.sh before generating).
       # Exclude the *_ph.cpp aggregator units — they re-include the split
       # implementations and cause duplicate-symbol link errors.
@@ -78,5 +73,3 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_UIApplicationSupportsIndoorMaps: NO
-    frameworks:
-      - Accelerate

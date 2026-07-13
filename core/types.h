@@ -51,26 +51,6 @@ struct FlowField {
     inline f32 dy(int ty, int tx) const { return flow[((size_t)ty * nx + tx) * 2 + 1]; }
 };
 
-struct TileHessian {
-    int ny = 0;
-    int nx = 0;
-    std::vector<f32> a00, a01, a11;
-
-    TileHessian() = default;
-    TileHessian(int ny_, int nx_)
-        : ny(ny_), nx(nx_),
-          a00((size_t)ny_ * nx_, 0.f),
-          a01((size_t)ny_ * nx_, 0.f),
-          a11((size_t)ny_ * nx_, 0.f) {}
-
-    inline f32& v00(int ty, int tx) { return a00[(size_t)ty * nx + tx]; }
-    inline f32& v01(int ty, int tx) { return a01[(size_t)ty * nx + tx]; }
-    inline f32& v11(int ty, int tx) { return a11[(size_t)ty * nx + tx]; }
-    inline f32 v00(int ty, int tx) const { return a00[(size_t)ty * nx + tx]; }
-    inline f32 v01(int ty, int tx) const { return a01[(size_t)ty * nx + tx]; }
-    inline f32 v11(int ty, int tx) const { return a11[(size_t)ty * nx + tx]; }
-};
-
 // Per-grey-pixel 2x2 covariance field (steerable kernels): [h, w, 4] = xx,xy,yx,yy.
 struct CovField {
     int h = 0;
@@ -96,24 +76,16 @@ struct CFA {
 // Full pipeline configuration, mirroring configs/default.yaml.
 struct Config {
     float scale = 2.0f;
-    int   input_crop_factor = 1; // 2 = center-crop half-res before SR (3 MP -> 12 MP out).
     bool  bayer_mode = true;
 
     // Noise model: sigma^2 = alpha * I + beta   (already scaled for ISO).
     float alpha = 1.80710882e-4f;
     float beta  = 3.1937599182e-6f;
 
-    // Monte Carlo noise model curves
-    std::vector<float> std_curve;  // Standard deviation curve for noise model
-    std::vector<float> diff_curve; // Difference curve for noise model
-
     // Alignment (coarse-to-fine handled internally).
     std::vector<int> bm_factors      = {1, 2, 4, 4};
     std::vector<int> bm_tile_sizes   = {16, 16, 16, 8};
-    std::vector<int> bm_search_radii = {2, 4, 4, 4};
-    bool alignment_full_res = true;
-    bool bm_l1_finest = false;
-    float bm_peak_threshold = 1.0f;
+    std::vector<int> bm_search_radii = {1, 4, 4, 4};
     int  ica_n_iter = 3;
 
     // Robustness.
@@ -133,10 +105,8 @@ struct Config {
     float D_tr      = 0.014f;
     float k_stretch = 4.0f;
     float k_shrink  = 2.0f;
-    float aniso_detail_floor = 1.0f;
+    float aniso_detail_floor = 1.65f;
     float color_saturation = 1.0f;
-    int   merge_radius = 2;
-    float max_frame_count = 5.f;
 
     CFA cfa;
     float white_balance[3] = {1.f, 1.f, 1.f};

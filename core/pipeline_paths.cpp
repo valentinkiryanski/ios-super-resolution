@@ -192,8 +192,8 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
     const int nch = work.bayer_mode ? 3 : 1;
 
     report("Reference: grey + pyramid", 0.05f);
-    Image ref_grey = compute_alignment_guide(ref, work);
-    AlignmentRef align_ref = init_alignment(ref_grey, work, tile_size);
+    Image ref_grey = compute_grey_decimate(ref, work.bayer_mode);
+    Pyramid ref_pyr = build_pyramid(ref_grey, work.bm_factors);
     RefStats ref_stats = init_robustness(ref, work);
     CovField ref_covs = estimate_kernels(ref, work);
 
@@ -215,8 +215,8 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
         Image comp = load_raw_frame(paths[k], work, false, ref_h, ref_w);
         if (comp.h <= 0) continue;
 
-        Image comp_grey = compute_alignment_guide(comp, work);
-        FlowField flow = align_frame(align_ref, comp_grey, work);
+        Image comp_grey = compute_grey_decimate(comp, work.bayer_mode);
+        FlowField flow = align(ref_pyr, ref_grey, comp_grey, work, tile_size);
         Image rob = compute_robustness(comp, ref_stats, flow, tile_size, work);
         CovField covs = estimate_kernels(comp, work);
 
@@ -244,7 +244,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
 
     // Release reference-side helpers not needed during merge.
     ref_grey = Image();
-    align_ref = AlignmentRef();
+    ref_pyr = Pyramid();
     ref_stats = RefStats();
 
     report("Loading frames for merge", 0.44f);
@@ -256,16 +256,17 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
     }
 
     std::vector<CachedCompFrame> cached;
-    std::vector<int> cached_indices;
+    std::vector<CachedCompMeta> cached_meta;
     const bool stream_comp_raw = (n - 1) > 4; // 6+ frames: stream; ≤5 uses fast preload
 
     if (stream_comp_raw) {
-        cached_indices.reserve(n - 1);
+        cached_meta.reserve(n - 1);
         for (int k = 1; k < n; ++k) {
-            if (fs::exists(cache / ("f" + std::to_string(k) + ".flow")))
-                cached_indices.push_back(k);
+            CachedCompMeta meta;
+            if (load_cached_comp_meta(cache, k, meta))
+                cached_meta.push_back(std::move(meta));
         }
-        if (cached_indices.empty()) {
+        if (cached_meta.empty()) {
             fs::remove_all(cache, ec);
             report("Error: could not load cached frames", 1.f);
             return Image();
@@ -314,9 +315,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
         Image num_band(bh, Ws, nch), den_band(bh, Ws, nch);
 
         if (stream_comp_raw) {
-            for (int index : cached_indices) {
-                CachedCompMeta meta;
-                if (!load_cached_comp_meta(cache, index, meta)) continue;
+            for (const CachedCompMeta& meta : cached_meta) {
                 Image comp;
                 if (!load_cached_comp_raw(cache, meta.index, comp)) continue;
                 merge_comp_band(comp, meta.flow, meta.covs, meta.rob, tile_size,
@@ -338,7 +337,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
 
     writer.close();
     cached.clear();
-    cached_indices.clear();
+    cached_meta.clear();
     ref = Image();
     ref_covs = CovField();
     fs::remove_all(cache, ec);

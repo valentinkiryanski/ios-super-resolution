@@ -3,10 +3,6 @@
 
 namespace hhsr {
 
-static inline int alignment_raw_scale(const Config& cfg) {
-    return (cfg.bayer_mode && !cfg.alignment_full_res) ? 2 : 1;
-}
-
 // Alg. 7: guide image at half resolution. For bayer, average the two greens
 // and keep R/B, undoing white balance. For grey mode the input is the guide.
 static Image compute_guide(const Image& raw, const Config& cfg) {
@@ -58,38 +54,15 @@ static void local_stats_3x3(const Image& guide, Image& means, Image& vars) {
     }
 }
 
-static inline f32 dogson_quadratic(f32 x) {
-    x = std::fabs(x);
-    if (x <= 0.5f) return -2.f * x * x + 1.f;
-    if (x <= 1.5f) return x * x - 2.5f * x + 1.5f;
-    return 0.f;
-}
-
-static inline bool dogson_interp(const Image& img, f32 y, f32 x, int ch, f32& out) {
-    if (!(y >= 0.f && y < img.h && x >= 0.f && x < img.w)) return false;
-    int cy = (int)std::lround(y);
-    int cx = (int)std::lround(x);
-    f32 acc = 0.f, wacc = 0.f;
-    for (int i = -1; i <= 1; ++i) {
-        int yy = (int)clampf((f32)(cy + i), 0.f, (f32)(img.h - 1));
-        f32 wy = dogson_quadratic((f32)yy - y);
-        for (int j = -1; j <= 1; ++j) {
-            int xx = (int)clampf((f32)(cx + j), 0.f, (f32)(img.w - 1));
-            f32 w = wy * dogson_quadratic((f32)xx - x);
-            acc += img.at(yy, xx, ch) * w;
-            wacc += w;
-        }
-    }
-    if (wacc <= 1e-8f) return false;
-    out = acc / wacc;
-    return true;
-}
-
-static inline bool sample_stat_raw(const Image& img, f32 raw_y, f32 raw_x,
-                                   bool bayer_mode, int ch, f32& out) {
-    f32 y = bayer_mode ? (raw_y + 0.5f) / 2.f - 0.5f : raw_y;
-    f32 x = bayer_mode ? (raw_x + 0.5f) / 2.f - 0.5f : raw_x;
-    return dogson_interp(img, y, x, ch, out);
+static inline f32 bilinear(const Image& img, f32 y, f32 x, int ch) {
+    y = clampf(y, 0.f, (f32)(img.h - 1));
+    x = clampf(x, 0.f, (f32)(img.w - 1));
+    int y0 = (int)std::floor(y), x0 = (int)std::floor(x);
+    int y1 = std::min(y0 + 1, img.h - 1), x1 = std::min(x0 + 1, img.w - 1);
+    f32 fy = y - y0, fx = x - x0;
+    f32 top = img.at(y0, x0, ch) * (1 - fx) + img.at(y0, x1, ch) * fx;
+    f32 bot = img.at(y1, x0, ch) * (1 - fx) + img.at(y1, x1, ch) * fx;
+    return top * (1 - fy) + bot * fy;
 }
 
 RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
@@ -102,11 +75,12 @@ RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
 
 Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
                          const FlowField& flow, int tile_size, const Config& cfg) {
-    int rh = comp_raw.h;
-    int rw = comp_raw.w;
+    int gh = cfg.bayer_mode ? comp_raw.h / 2 : comp_raw.h;
+    int gw = cfg.bayer_mode ? comp_raw.w / 2 : comp_raw.w;
 
     if (!cfg.robustness_enabled) {
-        Image r(rh, rw, 1);
+        // Neutral robustness of 1 everywhere, at grey resolution.
+        Image r(gh, gw, 1);
         std::fill(r.data.begin(), r.data.end(), 1.f);
         return r;
     }
@@ -116,8 +90,8 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
     local_stats_3x3(guide, cmeans, cvars);
     int nc = guide.c;
 
-    int align_scale = alignment_raw_scale(cfg);
-    int raw_tile = std::max(1, tile_size * align_scale);
+    // Flow tile size expressed in grey pixels (alignment runs on grey).
+    int gts = std::max(1, tile_size);
     int tny = flow.ny, tnx = flow.nx;
 
     // Flow-irregularity map S over the tile grid (Alg. 6 penalty).
@@ -139,68 +113,58 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
         }
     }
 
-    // R at raw resolution, matching the coordinate basis used by merge.py.
-    Image R(rh, rw, 1);
-    parallel_rows(rh, cfg.num_threads, [&](int y) {
-        int ty = std::min(y / raw_tile, tny - 1);
-        for (int x = 0; x < rw; ++x) {
-            int tx = std::min(x / raw_tile, tnx - 1);
-            f32 fx_raw = flow.dx(ty, tx) * align_scale;
-            f32 fy_raw = flow.dy(ty, tx) * align_scale;
-            f32 wy = (f32)y + fy_raw;
-            f32 wx = (f32)x + fx_raw;
+    // R at grey resolution.
+    Image R(gh, gw, 1);
+    parallel_rows(gh, cfg.num_threads, [&](int y) {
+        int ty = std::min(y / gts, tny - 1);
+        for (int x = 0; x < gw; ++x) {
+            int tx = std::min(x / gts, tnx - 1);
+            f32 fx = flow.dx(ty, tx), fy = flow.dy(ty, tx);
 
             f32 d_sq = 0.f, sigma_sq = 0.f;
-            bool valid = true;
             for (int c = 0; c < nc; ++c) {
-                f32 rm = 0.f, cm = 0.f, sigma_p_sq = 0.f;
-                if (!sample_stat_raw(ref_stats.means, (f32)y, (f32)x, cfg.bayer_mode, c, rm) ||
-                    !sample_stat_raw(cmeans, wy, wx, cfg.bayer_mode, c, cm) ||
-                    !sample_stat_raw(ref_stats.stds, (f32)y, (f32)x, cfg.bayer_mode, c, sigma_p_sq)) {
-                    valid = false;
-                    break;
-                }
+                f32 rm = ref_stats.means.at(std::min(y, ref_stats.means.h - 1),
+                                            std::min(x, ref_stats.means.w - 1), c);
+                f32 cm = bilinear(cmeans, y + fy, x + fx, c);
                 f32 dp = std::fabs(rm - cm);
 
-                // Noise model: use Monte Carlo curves if available, else affine approximation
+                // Noise model: sigma^2 = alpha*I + beta (affine). This replaces
+                // the Monte-Carlo std/diff curves of the reference with a direct
+                // evaluation (documented approximation).
                 f32 brightness = clampf(rm, 0.f, 1.f);
-                f32 sigma_t, d_t;
-                get_noise_model(brightness, cfg, sigma_t, d_t);
-                f32 sigma_t_sq = sigma_t * sigma_t;
-                f32 d_t_sq = d_t * d_t;
+                f32 sigma_t_sq = std::max(cfg.alpha * brightness + cfg.beta, 1e-8f);
+                f32 d_t_sq = sigma_t_sq;
 
+                f32 sigma_p_sq = ref_stats.stds.at(std::min(y, ref_stats.stds.h - 1),
+                                                   std::min(x, ref_stats.stds.w - 1), c);
                 sigma_sq += std::max(sigma_p_sq, sigma_t_sq);
 
                 f32 dp_sq = dp * dp;
                 f32 shrink = dp_sq / (dp_sq + d_t_sq);
                 d_sq += dp_sq * shrink * shrink;
             }
-            if (!valid) {
-                R.at(y, x) = 0.f;
-                continue;
-            }
             f32 s = S[(size_t)ty * tnx + tx];
             R.at(y, x) = clampf(s * std::exp(-d_sq / std::max(sigma_sq, 1e-8f)) - cfg.r_t, 0.f, 1.f);
         }
     });
 
-    // Alg. 9: 5x5 local minimum, returned at raw resolution like the Python
-    // implementation consumed by merge.py.
-    Image r_raw(rh, rw, 1);
-    parallel_rows(rh, cfg.num_threads, [&](int y) {
-        for (int x = 0; x < rw; ++x) {
+    // Alg. 9: 5x5 local minimum. Returned at grey resolution; merge indexes it
+    // in grey coordinates (raw / up), which halves its memory footprint.
+    Image r_grey(gh, gw, 1);
+    for (int y = 0; y < gh; ++y) {
+        for (int x = 0; x < gw; ++x) {
             f32 mn = 1e30f;
             for (int i = -2; i <= 2; ++i) {
-                int yy = (int)clampf((f32)(y + i), 0.f, (f32)(rh - 1));
+                int yy = (int)clampf((f32)(y + i), 0.f, (f32)(gh - 1));
                 for (int j = -2; j <= 2; ++j) {
-                    int xx = (int)clampf((f32)(x + j), 0.f, (f32)(rw - 1));
+                    int xx = (int)clampf((f32)(x + j), 0.f, (f32)(gw - 1));
                     mn = std::min(mn, R.at(yy, xx));
                 }
             }
-            r_raw.at(y, x) = mn;
+            r_grey.at(y, x) = mn;
         }
-    });
-    return r_raw;
+    }
+    return r_grey;
 }
 
 } // namespace hhsr

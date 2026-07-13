@@ -21,6 +21,9 @@ static void compute_k(f32 l1, f32 l2, f32& k1, f32& k2, const Config& cfg) {
     f32 A = 1.f + std::sqrt(std::max((l1 - l2) / (sum == 0.f ? 1e-12f : sum), 0.f));
     f32 D = clampf(1.f - std::sqrt(std::max(l1, 0.f)) / cfg.D_tr + cfg.D_th, 0.f, 1.f);
 
+    if (D < 0.55f && cfg.aniso_detail_floor > 1.f)
+        A = std::max(A, cfg.aniso_detail_floor);
+
     f32 kk1, kk2;
     if (cfg.selection == SelectionLaw::HardThreshold) {
         if (A > 1.95f) { kk1 = 1.f / cfg.k_shrink; kk2 = cfg.k_stretch; }
@@ -33,28 +36,10 @@ static void compute_k(f32 l1, f32 l2, f32& k1, f32& k2, const Config& cfg) {
     k2 = cfg.k_detail * ((1.f - D) * kk2 + D * cfg.k_denoise);
 }
 
-// PyTorch conv2d gradient computation matching Python's kernels.py
-static Image compute_gradients_pytorch(const Image& grey) {
-    int h = grey.h, w = grey.w;
-    Image grad(h - 1, w - 1, 2);
-    
-    for (int y = 0; y < h - 1; ++y) {
-        for (int x = 0; x < w - 1; ++x) {
-            f32 gx = -0.5f * grey.at(y, x) + 0.5f * grey.at(y, x + 1) +
-                      0.5f * grey.at(y + 1, x) + 0.5f * grey.at(y + 1, x + 1);
-            f32 gy = 0.5f * grey.at(y, x) + 0.5f * grey.at(y, x + 1) +
-                     -0.5f * grey.at(y + 1, x) + 0.5f * grey.at(y + 1, x + 1);
-            grad.at(y, x, 0) = gx;
-            grad.at(y, x, 1) = gy;
-        }
-    }
-    return grad;
-}
-
 CovField estimate_kernels(const Image& raw, const Config& cfg) {
     Image vst = apply_gat(raw, cfg.alpha, cfg.beta);
     Image grey = compute_grey_decimate(vst, cfg.bayer_mode);
-    Image grad = compute_gradients_pytorch(grey); // [gh-1, gw-1, 2]
+    Image grad = compute_gradients(grey); // [gh-1, gw-1, 2]
 
     int H = grey.h, W = grey.w;
     CovField covs(H, W);
