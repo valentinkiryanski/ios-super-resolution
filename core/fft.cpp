@@ -565,36 +565,56 @@ static f32 box_sum_sq(const f32* patch, int P, int tile_size, int oy, int ox) {
 }
 
 // block_matching.py align_lvl_block_matching_L2 (single tile).
-void block_match_l2_tile(const cf* ref_rfft, int patch_P,
-                         const Image& moving, int ty, int tx,
+void block_match_l2_tile(const Image& ref, const Image& moving, int ty, int tx,
                          int tile_size, int search_radius,
                          f32 align_dx, f32 align_dy,
                          int& out_dx, int& out_dy) {
-    int P = patch_P;
+    out_dx = 0;
+    out_dy = 0;
+    if (ref.h <= 0 || ref.w <= 0 || moving.h <= 0 || moving.w <= 0) return;
+
+    int P = tile_size + 2 * search_radius;
     int corr_size = 2 * search_radius + 1;
     int igx = (int)std::lround(align_dx);
     int igy = (int)std::lround(align_dy);
     int top = ty * tile_size + igy;
     int left = tx * tile_size + igx;
+    const int mh = moving.h - 1;
+    const int mw = moving.w - 1;
 
-    std::vector<f32> search((size_t)P * P, 0.f);
+    thread_local std::vector<f32> ref_tile;
+    thread_local std::vector<f32> search;
+    thread_local std::vector<cf> ref_rfft;
+    thread_local std::vector<cf> mov_rfft;
+    thread_local std::vector<cf> prod;
+    thread_local std::vector<f32> corrs;
+
+    ref_tile.assign((size_t)P * P, 0.f);
+    int oy = ty * tile_size, ox = tx * tile_size;
+    for (int i = 0; i < tile_size; ++i)
+        for (int j = 0; j < tile_size; ++j)
+            if (ref.inside(oy + i, ox + j))
+                ref_tile[(size_t)i * P + j] = ref.at(oy + i, ox + j);
+    ref_rfft = rfft2_real_patch(ref_tile, P, P);
+
+    search.assign((size_t)P * P, 0.f);
     for (int i = 0; i < P; ++i) {
         for (int j = 0; j < P; ++j) {
             int yy = top + i - search_radius;
             int xx = left + j - search_radius;
-            yy = std::clamp(yy, 0, moving.h - 1);
-            xx = std::clamp(xx, 0, moving.w - 1);
+            yy = std::clamp(yy, 0, mh);
+            xx = std::clamp(xx, 0, mw);
             search[(size_t)i * P + j] = moving.at(yy, xx);
         }
     }
 
-    std::vector<cf> mov_rfft = rfft2_real_patch(search, P, P);
+    mov_rfft = rfft2_real_patch(search, P, P);
     int cw = P / 2 + 1;
-    std::vector<cf> prod((size_t)P * cw);
+    prod.resize((size_t)P * cw);
     for (size_t i = 0; i < prod.size(); ++i)
         prod[i] = std::conj(ref_rfft[i]) * mov_rfft[i];
 
-    std::vector<f32> corrs = irfft2_real_patch(prod, P, cw, P, P);
+    corrs = irfft2_real_patch(prod, P, cw, P, P);
     fftshift2d(corrs, P, P);
 
     int crop = (P - 1 - corr_size) / 2;
@@ -602,8 +622,6 @@ void block_match_l2_tile(const cf* ref_rfft, int patch_P,
     int c1 = crop + corr_size + 1;
 
     f32 best = std::numeric_limits<f32>::infinity();
-    out_dx = 0;
-    out_dy = 0;
     for (int py = 0; py < corr_size; ++py) {
         for (int px = 0; px < corr_size; ++px) {
             int cy = c0 + py, cx = c0 + px;

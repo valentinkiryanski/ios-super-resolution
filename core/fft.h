@@ -23,10 +23,9 @@ std::vector<cf> rfft2_real_patch(const std::vector<f32>& real, int h, int w);
 std::vector<f32> irfft2_real_patch(const std::vector<cf>& freq, int freq_h, int freq_w,
                                    int out_h, int out_w);
 
-// Python align_lvl_block_matching_L2 for one tile (uses precomputed ref rfft).
+// Python align_lvl_block_matching_L2 for one tile (ref rfft computed on demand).
 // align_dx/dy are the current per-tile flow; returns integer shift (dx,dy) to add.
-void block_match_l2_tile(const cf* ref_rfft, int patch_P,
-                         const Image& moving, int ty, int tx,
+void block_match_l2_tile(const Image& ref, const Image& moving, int ty, int tx,
                          int tile_size, int search_radius,
                          f32 align_dx, f32 align_dy,
                          int& out_dx, int& out_dy);

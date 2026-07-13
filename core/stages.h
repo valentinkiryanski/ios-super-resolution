@@ -44,9 +44,7 @@ struct AlignLevelPrep {
     int ny = 0;
     int nx = 0;
     int patch_P = 0;           // tile_size + 2*search_radius
-    int rfft_len = 0;          // patch_P * (patch_P/2+1)
     std::vector<f32> hessian;  // ny*nx*4: h00,h01,h10,h11
-    std::vector<cf> ref_rfft;  // ny*nx*rfft_len, precomputed rfft2 of padded ref tiles
 };
 
 struct AlignmentPrep {

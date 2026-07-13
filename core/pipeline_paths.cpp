@@ -196,6 +196,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
         ? compute_grey_align(ref, work.bayer_mode, work.num_threads)
         : compute_grey_decimate(ref, work.bayer_mode);
     AlignmentPrep ref_align = init_alignment(ref_grey, work);
+    ref_grey = Image();
     RefStats ref_stats = init_robustness(ref, work);
     CovField ref_covs = estimate_kernels(ref, work);
     Image accumulated_r;

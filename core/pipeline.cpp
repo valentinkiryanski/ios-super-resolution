@@ -30,6 +30,7 @@ Image process_burst(const std::vector<Image>& burst, const Config& cfg,
         ? compute_grey_align(ref, work.bayer_mode, work.num_threads)
         : compute_grey_decimate(ref, work.bayer_mode);
     AlignmentPrep ref_align = init_alignment(ref_grey, work);
+    ref_grey = Image();
 
     report("Reference: local stats", 0.05f);
     RefStats ref_stats = init_robustness(ref, work);
@@ -101,6 +102,7 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
         ? compute_grey_align(ref, work.bayer_mode, work.num_threads)
         : compute_grey_decimate(ref, work.bayer_mode);
     AlignmentPrep ref_align = init_alignment(ref_grey, work);
+    ref_grey = Image();
     RefStats ref_stats = init_robustness(ref, work);
     CovField ref_covs = estimate_kernels(ref, work);
 

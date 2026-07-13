@@ -135,15 +135,11 @@ static void block_match_l2_level(const AlignLevelPrep& prep, const Image& moving
     parallel_rows(ny, num_threads, [&](int ty) {
         for (int tx = 0; tx < nx; ++tx) {
             f32 gx = flow.dx(ty, tx), gy = flow.dy(ty, tx);
-            int igx = (int)std::lround(gx), igy = (int)std::lround(gy);
-            const cf* ref_fft = prep.ref_rfft.data() +
-                                (size_t)(ty * nx + tx) * prep.rfft_len;
             int dx = 0, dy = 0;
-            block_match_l2_tile(ref_fft, prep.patch_P, moving, ty, tx,
+            block_match_l2_tile(prep.ref_lvl, moving, ty, tx,
                                 prep.tile_size, prep.search_radius, gx, gy, dx, dy);
             flow.dx(ty, tx) = gx + (f32)dx;
             flow.dy(ty, tx) = gy + (f32)dy;
-            (void)igx; (void)igy;
         }
     });
 }
@@ -224,6 +220,8 @@ static void ica_refine_level(const AlignLevelPrep& prep, const Image& moving,
 
 AlignmentPrep init_alignment(const Image& ref_grey, const Config& cfg) {
     AlignmentPrep prep;
+    if (ref_grey.h <= 0 || ref_grey.w <= 0) return prep;
+
     int tileSize = cfg.bm_tile_sizes.empty() ? 16 : cfg.bm_tile_sizes[0];
     int padH = (ref_grey.h % tileSize != 0) ? (tileSize - ref_grey.h % tileSize) : 0;
     int padW = (ref_grey.w % tileSize != 0) ? (tileSize - ref_grey.w % tileSize) : 0;
@@ -234,45 +232,39 @@ AlignmentPrep init_alignment(const Image& ref_grey, const Config& cfg) {
 
     for (int lvl = 0; lvl < nlev; ++lvl) {
         AlignLevelPrep& L = prep.levels[(size_t)lvl];
-        L.ref_lvl = pyr.levels[(size_t)lvl];
+        L.ref_lvl = std::move(pyr.levels[(size_t)lvl]);
         L.tile_size = (lvl < (int)cfg.bm_tile_sizes.size())
                           ? cfg.bm_tile_sizes[(size_t)lvl] : tileSize;
         L.search_radius = (lvl < (int)cfg.bm_search_radii.size())
                               ? cfg.bm_search_radii[(size_t)lvl] : 2;
+        if (L.tile_size <= 0 || L.ref_lvl.h <= 0 || L.ref_lvl.w <= 0) continue;
         L.ny = L.ref_lvl.h / L.tile_size;
         L.nx = L.ref_lvl.w / L.tile_size;
         L.patch_P = L.tile_size + 2 * L.search_radius;
-        L.rfft_len = L.patch_P * (L.patch_P / 2 + 1);
+        if (L.ny <= 0 || L.nx <= 0) continue;
 
         compute_sobel_grad_same(L.ref_lvl, L.gradx, L.grady);
         compute_hessian(L.gradx, L.grady, L.tile_size, L.ny, L.nx, L.hessian);
-
-        L.ref_rfft.resize((size_t)L.ny * L.nx * L.rfft_len);
-        std::vector<f32> tile((size_t)L.patch_P * L.patch_P, 0.f);
-        for (int ty = 0; ty < L.ny; ++ty) {
-            for (int tx = 0; tx < L.nx; ++tx) {
-                int oy = ty * L.tile_size, ox = tx * L.tile_size;
-                for (int i = 0; i < L.tile_size; ++i)
-                    for (int j = 0; j < L.tile_size; ++j)
-                        tile[(size_t)i * L.patch_P + j] = L.ref_lvl.at(oy + i, ox + j);
-                auto rf = rfft2_real_patch(tile, L.patch_P, L.patch_P);
-                std::copy(rf.begin(), rf.end(),
-                          L.ref_rfft.begin() + (size_t)(ty * L.nx + tx) * L.rfft_len);
-            }
-        }
     }
     return prep;
 }
 
 FlowField align(const AlignmentPrep& ref_prep, const Image& moving_grey,
                 const Config& cfg) {
+    if (ref_prep.levels.empty() || moving_grey.h <= 0 || moving_grey.w <= 0)
+        return FlowField();
+
     Pyramid mov_pyr = build_pyramid(moving_grey, cfg.bm_factors);
     int nlev = (int)ref_prep.levels.size();
+    if ((int)mov_pyr.levels.size() != nlev) return FlowField();
+
     FlowField flow;
 
     for (int lvl = nlev - 1; lvl >= 0; --lvl) {
         const AlignLevelPrep& prep = ref_prep.levels[(size_t)lvl];
+        if (prep.ny <= 0 || prep.nx <= 0) continue;
         const Image& moving = mov_pyr.levels[(size_t)lvl];
+        if (moving.h <= 0 || moving.w <= 0) continue;
         int list_id = lvl;
         bool use_l1 = (lvl < (int)cfg.bm_metrics.size() && cfg.bm_metrics[(size_t)lvl] == "L1");
 
