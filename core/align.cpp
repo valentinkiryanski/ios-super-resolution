@@ -1,6 +1,7 @@
 #include "stages.h"
 #include "parallel.h"
 #include "linalg.h"
+#include "fft.h"
 
 namespace hhsr {
 
@@ -25,57 +26,187 @@ static inline f32 sample_int_clamp(const Image& img, int y, int x) {
 
 // Block matching at one pyramid level. `init` provides a per-tile flow guess
 // (already scaled to this level's pixels). Returns refined per-tile flow.
-static FlowField block_match_level(const Image& ref, const Image& moving,
-                                   int tile_size, int search_radius,
-                                   const FlowField& init, bool use_l1,
-                                   int num_threads) {
-    int ny = std::max(1, ref.h / tile_size);
-    int nx = std::max(1, ref.w / tile_size);
-    FlowField flow(ny, nx);
+static FlowField block_match_level(const Image& ref,
+    const Image& moving,
+    int tile_size,
+    int search_radius,
+    const FlowField& init,
+    bool use_l1,
+    int num_threads)
+{
+int ny = std::max(1, ref.h / tile_size);
+int nx = std::max(1, ref.w / tile_size);
 
-    parallel_rows(ny, num_threads, [&](int ty) {
-        for (int tx = 0; tx < nx; ++tx) {
-            f32 gx = init.nx > 0 ? init.dx(std::min(ty, init.ny - 1), std::min(tx, init.nx - 1)) : 0.f;
-            f32 gy = init.nx > 0 ? init.dy(std::min(ty, init.ny - 1), std::min(tx, init.nx - 1)) : 0.f;
-            int igx = (int)std::lround(gx);
-            int igy = (int)std::lround(gy);
+FlowField flow(ny, nx);
 
-            int oy = ty * tile_size, ox = tx * tile_size;
-            f32 best = use_l1 ? -1e30f : 1e30f;
-            int bestdx = igx, bestdy = igy;
 
-            for (int sdy = -search_radius; sdy <= search_radius; ++sdy) {
-                for (int sdx = -search_radius; sdx <= search_radius; ++sdx) {
-                    int fdx = igx + sdx, fdy = igy + sdy;
-                    f32 cost = 0.f;
-                    for (int i = 0; i < tile_size; ++i) {
-                        int ry = oy + i;
-                        if (ry >= ref.h) break;
-                        for (int j = 0; j < tile_size; ++j) {
-                            int rx = ox + j;
-                            if (rx >= ref.w) break;
-                            f32 m = sample_int_clamp(moving, ry + fdy, rx + fdx);
-                            f32 d = ref.at(ry, rx) - m;
-                            cost += use_l1 ? std::fabs(d) : d * d;
-                        }
-                    }
-                    if (use_l1) {
-                        // Keep Python CUDA parity, including its L1 min-search logic.
-                        if (best < cost) { best = cost; bestdx = fdx; bestdy = fdy; }
-                    } else {
-                        if (cost < best) { best = cost; bestdx = fdx; bestdy = fdy; }
-                    }
-                }
-            }
-            // Python (block_matching.py): `alignment += integer_shift`. The
-            // integer search is centred on round(init) but the shift is added
-            // to the *unrounded* init, preserving the sub-pixel part produced
-            // by the previous level's ICA. Do the same here.
-            flow.dx(ty, tx) = gx + (f32)(bestdx - igx);
-            flow.dy(ty, tx) = gy + (f32)(bestdy - igy);
-        }
-    });
-    return flow;
+parallel_rows(ny, num_threads, [&](int ty)
+{
+for(int tx=0; tx<nx; tx++)
+{
+
+f32 gx =
+init.nx > 0 ?
+init.dx(
+std::min(ty, init.ny-1),
+std::min(tx, init.nx-1)
+)
+:
+0.f;
+
+
+f32 gy =
+init.nx > 0 ?
+init.dy(
+std::min(ty, init.ny-1),
+std::min(tx, init.nx-1)
+)
+:
+0.f;
+
+
+
+int igx =
+(int)std::lround(gx);
+
+int igy =
+(int)std::lround(gy);
+
+
+
+int bestdx = igx;
+int bestdy = igy;
+
+
+
+int ox =
+tx * tile_size;
+
+int oy =
+ty * tile_size;
+
+
+
+if(use_l1)
+{
+// Keep the original spatial L1 search.
+float best =
+-1e30f;
+
+
+for(int sdy=-search_radius;
+sdy<=search_radius;
+sdy++)
+{
+for(int sdx=-search_radius;
+sdx<=search_radius;
+sdx++)
+{
+
+int fdx =
+igx + sdx;
+
+int fdy =
+igy + sdy;
+
+
+float cost=0.f;
+
+
+for(int y=0;y<tile_size;y++)
+{
+int ry=oy+y;
+
+if(ry>=ref.h)
+ break;
+
+
+for(int x=0;x<tile_size;x++)
+{
+ int rx=ox+x;
+
+ if(rx>=ref.w)
+     break;
+
+
+ float m =
+     sample_int_clamp(
+         moving,
+         ry+fdy,
+         rx+fdx
+     );
+
+
+ cost +=
+     std::fabs(
+         ref.at(ry,rx)-m
+     );
+}
+}
+
+
+// Python parity:
+// L1 keeps the maximum score.
+if(cost>best)
+{
+best=cost;
+
+bestdx=fdx;
+bestdy=fdy;
+}
+}
+}
+
+}
+else
+{
+//
+// FFT L2 block matching
+//
+int dx,dy;
+
+
+fft_find_best_shift(
+ref,
+moving,
+ox,
+oy,
+tile_size,
+search_radius,
+dx,
+dy
+);
+
+
+bestdx =
+igx + dx;
+
+bestdy =
+igy + dy;
+}
+
+
+
+//
+// Same as Python:
+//
+// alignment += integer_shift
+//
+// Keep subpixel component from ICA.
+//
+flow.dx(ty,tx)=
+gx +
+(f32)(bestdx-igx);
+
+
+flow.dy(ty,tx)=
+gy +
+(f32)(bestdy-igy);
+}
+});
+
+
+return flow;
 }
 
 // Nearest-neighbour resize of a flow field to a new tile grid, scaling the

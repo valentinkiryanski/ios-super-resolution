@@ -1,15 +1,15 @@
 #pragma once
 //
-// Arbitrary-size FFT used to reproduce the Python reference's frequency-domain
-// stages exactly (grey_method: FFT low-pass, and FFT-based L2 block matching).
+// FFT utilities used by the Handheld Multi-Frame Super-Resolution pipeline.
 //
-// Normalization matches numpy / torch (norm="backward"): the forward transform
-// is unnormalized and the inverse is scaled by 1/N. Power-of-two transforms are
-// delegated to Accelerate/vDSP on Apple platforms and fall back to a portable
-// radix-2 implementation elsewhere; arbitrary lengths use Bluestein's algorithm
-// on top of the power-of-two transform.
+// Provides:
+//  - arbitrary-size FFT (numpy/torch backward normalization)
+//  - FFT grayscale low-pass
+//  - FFT L2 block matching correlation
 //
+
 #include "types.h"
+
 #include <complex>
 #include <vector>
 
@@ -17,18 +17,95 @@ namespace hhsr {
 
 using cf = std::complex<float>;
 
-// In-place 1D FFT of arbitrary length. inverse=false -> forward (sign -1,
-// unnormalized); inverse=true -> inverse (sign +1, scaled by 1/N).
+
+// -------------------------------------------------------------------------
+// Generic FFT
+// -------------------------------------------------------------------------
+
+// In-place 1D FFT.
+// inverse=false:
+//      forward transform, unnormalized
+// inverse=true:
+//      inverse transform, scaled by 1/N
 void fft_1d(std::vector<cf>& a, bool inverse);
 
-// In-place 2D FFT on row-major [h,w] complex data (rows then columns). Matches
-// torch.fft.fft2 / ifft2 with the default backward normalization.
-void fft_2d(std::vector<cf>& data, int h, int w, bool inverse);
 
-// Alg. 3 (ComputeGrayscaleImage, grey_method: FFT): full-resolution ideal
-// low-pass that keeps the central half of the spectrum on each axis. Mirrors
-// compute_grey_images(..., "FFT"): fft2 -> fftshift -> zero the outer quarter
-// on every side -> ifftshift -> ifft2 -> real. Input must be single channel.
+// In-place 2D FFT.
+// Data layout:
+//      row-major [h,w]
+// Matches:
+//      torch.fft.fft2(...)
+//      torch.fft.ifft2(...)
+//
+// Default normalization:
+//      "backward"
+void fft_2d(std::vector<cf>& data,
+            int h,
+            int w,
+            bool inverse);
+
+
+// -------------------------------------------------------------------------
+// Python alignment FFT grey generation
+// -------------------------------------------------------------------------
+
+// Equivalent to Python:
+//
+// fft2
+// fftshift
+// remove outer quarters of spectrum
+// ifftshift
+// ifft2
+//
+// Used for:
+//     grey_method = FFT
+//
 Image fft_grey_lowpass(const Image& raw);
+
+
+
+// -------------------------------------------------------------------------
+// FFT L2 block matching
+// -------------------------------------------------------------------------
+
+// Computes the correlation surface:
+//
+//      corr = IFFT( FFT(A) * conj(FFT(B)) )
+//
+// Equivalent to:
+//
+// torch.fft.irfft2(
+//      torch.fft.rfft2(A) *
+//      torch.conj(torch.fft.rfft2(B))
+// )
+//
+// Result has size h*w.
+std::vector<f32> fft_cross_correlation(
+        const std::vector<f32>& a,
+        const std::vector<f32>& b,
+        int h,
+        int w);
+
+
+// Extract the best integer displacement from an FFT correlation map.
+//
+// Python block matching searches offsets:
+//      [-radius,+radius]
+//
+// Returns:
+//      dx,dy
+//
+// minimizing L2 distance.
+void fft_find_best_shift(
+        const Image& ref_tile,
+        const Image& moving,
+        int ox,
+        int oy,
+        int tile_size,
+        int search_radius,
+        int& best_dx,
+        int& best_dy);
+
+
 
 } // namespace hhsr
