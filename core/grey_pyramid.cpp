@@ -122,6 +122,36 @@ Image compute_gradients_sobel(const Image& grey) {
     return grad;
 }
 
+// ICA.py init_ica: F.conv2d(..., SOBEL_X/Y, padding='same').
+void compute_sobel_grad_same(const Image& grey, Image& gradx, Image& grady) {
+    gradx = Image(grey.h, grey.w, 1);
+    grady = Image(grey.h, grey.w, 1);
+    for (int y = 0; y < grey.h; ++y) {
+        for (int x = 0; x < grey.w; ++x) {
+            f32 l = grey.at(y, std::max(0, x - 1));
+            f32 r = grey.at(y, std::min(grey.w - 1, x + 1));
+            f32 u = grey.at(std::max(0, y - 1), x);
+            f32 d = grey.at(std::min(grey.h - 1, y + 1), x);
+            gradx.at(y, x) = r - l;
+            grady.at(y, x) = d - u;
+        }
+    }
+}
+
+// alignment.py init_alignment: F.pad(..., mode='circular') bottom/right only.
+Image circular_pad_br(const Image& img, int pad_bottom, int pad_right) {
+    if (pad_bottom == 0 && pad_right == 0) return img;
+    int oh = img.h + pad_bottom, ow = img.w + pad_right;
+    Image out(oh, ow, img.c);
+    for (int y = 0; y < oh; ++y) {
+        for (int x = 0; x < ow; ++x) {
+            for (int c = 0; c < img.c; ++c)
+                out.at(y, x, c) = img.at(y % img.h, x % img.w, c);
+        }
+    }
+    return out;
+}
+
 Image gaussian_blur(const Image& src, float sigma) {
     if (sigma <= 0.f) return src;
     int radius = std::max(1, (int)std::ceil(3.f * sigma));

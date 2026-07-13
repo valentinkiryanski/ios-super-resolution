@@ -25,11 +25,11 @@ Image process_burst(const std::vector<Image>& burst, const Config& cfg,
     auto report = [&](const std::string& s, float f) { if (progress) progress(s, f); };
 
     // --- Reference-frame precomputation (Alg. 1 setup) ---
-    report("Reference: grey + pyramid", 0.02f);
+    report("Reference: grey + alignment prep", 0.02f);
     Image ref_grey = work.align_full_res
         ? compute_grey_align(ref, work.bayer_mode, work.num_threads)
         : compute_grey_decimate(ref, work.bayer_mode);
-    Pyramid ref_pyr = build_pyramid(ref_grey, work.bm_factors);
+    AlignmentPrep ref_align = init_alignment(ref_grey, work);
 
     report("Reference: local stats", 0.05f);
     RefStats ref_stats = init_robustness(ref, work);
@@ -50,7 +50,7 @@ Image process_burst(const std::vector<Image>& burst, const Config& cfg,
             ? compute_grey_align(comp, work.bayer_mode, work.num_threads)
             : compute_grey_decimate(comp, work.bayer_mode);
 
-        FlowField flow = align(ref_pyr, ref_grey, comp_grey, work, tile_size);
+        FlowField flow = align(ref_align, comp_grey, work);
         Image rob = compute_robustness(comp, ref_stats, flow, tile_size, work);
         if (work.accumulated_robustness_enabled && rob.h == accumulated_r.h && rob.w == accumulated_r.w) {
             for (size_t i = 0; i < accumulated_r.data.size(); ++i) accumulated_r.data[i] += rob.data[i];
@@ -96,11 +96,11 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
     auto report = [&](const std::string& s, float f) { if (progress) progress(s, f); };
 
     // --- Reference precomputation ---
-    report("Reference: grey + pyramid", 0.02f);
+    report("Reference: grey + alignment prep", 0.02f);
     Image ref_grey = work.align_full_res
         ? compute_grey_align(ref, work.bayer_mode, work.num_threads)
         : compute_grey_decimate(ref, work.bayer_mode);
-    Pyramid ref_pyr = build_pyramid(ref_grey, work.bm_factors);
+    AlignmentPrep ref_align = init_alignment(ref_grey, work);
     RefStats ref_stats = init_robustness(ref, work);
     CovField ref_covs = estimate_kernels(ref, work);
 
@@ -115,7 +115,7 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
             ? compute_grey_align(burst[k], work.bayer_mode, work.num_threads)
             : compute_grey_decimate(burst[k], work.bayer_mode);
         FrameData& fd = frames[k - 1];
-        fd.flow = align(ref_pyr, ref_grey, comp_grey, work, tile_size);
+        fd.flow = align(ref_align, comp_grey, work);
         fd.robustness = compute_robustness(burst[k], ref_stats, fd.flow, tile_size, work);
         if (work.accumulated_robustness_enabled &&
             fd.robustness.h == accumulated_r.h && fd.robustness.w == accumulated_r.w) {

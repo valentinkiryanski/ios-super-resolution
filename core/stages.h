@@ -4,6 +4,7 @@
 // reference (grey/pyramid, alignment, robustness, kernels, merge).
 //
 #include "types.h"
+#include "fft.h"
 #include <vector>
 
 namespace hhsr {
@@ -23,16 +24,41 @@ Pyramid build_pyramid(const Image& grey, const std::vector<int>& factors);
 Image compute_gradients(const Image& grey);
 // Sobel-style gradients with same-size output (ICA alignment parity).
 Image compute_gradients_sobel(const Image& grey);
+// Sobel with padding='same' (ICA.py init_ica parity): separate gradx/grady.
+void compute_sobel_grad_same(const Image& grey, Image& gradx, Image& grady);
+
+// Circular pad bottom/right (alignment.py init_alignment F.pad circular).
+Image circular_pad_br(const Image& img, int pad_bottom, int pad_right);
 
 // Separable Gaussian blur (used for robustness guide + optional smoothing).
 Image gaussian_blur(const Image& src, float sigma);
 
 // ---- align.cpp ----------------------------------------------------------
-// Full Alg. 2 registration: multi-scale block matching + ICA refinement.
-// Returns per-tile flow at the finest tile grid (tile_size = tile_sizes[0]).
-FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
-                const Image& moving_grey, const Config& cfg,
-                int tile_size);
+// Per-pyramid-level data precomputed in init_alignment (alignment.py).
+struct AlignLevelPrep {
+    Image ref_lvl;
+    Image gradx;
+    Image grady;
+    int tile_size = 0;
+    int search_radius = 0;
+    int ny = 0;
+    int nx = 0;
+    int patch_P = 0;           // tile_size + 2*search_radius
+    int rfft_len = 0;          // patch_P * (patch_P/2+1)
+    std::vector<f32> hessian;  // ny*nx*4: h00,h01,h10,h11
+    std::vector<cf> ref_rfft;  // ny*nx*rfft_len, precomputed rfft2 of padded ref tiles
+};
+
+struct AlignmentPrep {
+    std::vector<AlignLevelPrep> levels; // indexed by pyramid level (0=finest)
+};
+
+// alignment.py init_alignment: circular-pad ref, pyramid, tiled rfft, ICA prep.
+AlignmentPrep init_alignment(const Image& ref_grey, const Config& cfg);
+
+// alignment.py align: multi-scale BM + ICA using precomputed reference data.
+FlowField align(const AlignmentPrep& ref_prep, const Image& moving_grey,
+                const Config& cfg);
 
 // ---- robustness.cpp -----------------------------------------------------
 struct RefStats { Image means; Image stds; }; // both [gh, gw, ch]

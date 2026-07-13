@@ -1,15 +1,8 @@
 #pragma once
 //
-// FFT utilities used by the Handheld Multi-Frame Super-Resolution pipeline.
+// FFT utilities for Python parity (numpy/torch backward normalization).
 //
-// Provides:
-//  - arbitrary-size FFT (numpy/torch backward normalization)
-//  - FFT grayscale low-pass
-//  - FFT L2 block matching correlation
-//
-
 #include "types.h"
-
 #include <complex>
 #include <vector>
 
@@ -17,95 +10,25 @@ namespace hhsr {
 
 using cf = std::complex<float>;
 
-
-// -------------------------------------------------------------------------
-// Generic FFT
-// -------------------------------------------------------------------------
-
-// In-place 1D FFT.
-// inverse=false:
-//      forward transform, unnormalized
-// inverse=true:
-//      inverse transform, scaled by 1/N
 void fft_1d(std::vector<cf>& a, bool inverse);
+void fft_2d(std::vector<cf>& data, int h, int w, bool inverse);
 
-
-// In-place 2D FFT.
-// Data layout:
-//      row-major [h,w]
-// Matches:
-//      torch.fft.fft2(...)
-//      torch.fft.ifft2(...)
-//
-// Default normalization:
-//      "backward"
-void fft_2d(std::vector<cf>& data,
-            int h,
-            int w,
-            bool inverse);
-
-
-// -------------------------------------------------------------------------
-// Python alignment FFT grey generation
-// -------------------------------------------------------------------------
-
-// Equivalent to Python:
-//
-// fft2
-// fftshift
-// remove outer quarters of spectrum
-// ifftshift
-// ifft2
-//
-// Used for:
-//     grey_method = FFT
-//
+// Alg. 3 grey_method: FFT low-pass.
 Image fft_grey_lowpass(const Image& raw);
 
+// torch.fft.rfft2 on a real P×P patch -> [P, P/2+1] row-major.
+std::vector<cf> rfft2_real_patch(const std::vector<f32>& real, int h, int w);
 
+// torch.fft.irfft2(freq, s=(out_h,out_w)) -> real row-major [out_h*out_w].
+std::vector<f32> irfft2_real_patch(const std::vector<cf>& freq, int freq_h, int freq_w,
+                                   int out_h, int out_w);
 
-// -------------------------------------------------------------------------
-// FFT L2 block matching
-// -------------------------------------------------------------------------
-
-// Computes the correlation surface:
-//
-//      corr = IFFT( FFT(A) * conj(FFT(B)) )
-//
-// Equivalent to:
-//
-// torch.fft.irfft2(
-//      torch.fft.rfft2(A) *
-//      torch.conj(torch.fft.rfft2(B))
-// )
-//
-// Result has size h*w.
-std::vector<f32> fft_cross_correlation(
-        const std::vector<f32>& a,
-        const std::vector<f32>& b,
-        int h,
-        int w);
-
-
-// Extract the best integer displacement from an FFT correlation map.
-//
-// Python block matching searches offsets:
-//      [-radius,+radius]
-//
-// Returns:
-//      dx,dy
-//
-// minimizing L2 distance.
-void fft_find_best_shift(
-        const Image& ref_tile,
-        const Image& moving,
-        int ox,
-        int oy,
-        int tile_size,
-        int search_radius,
-        int& best_dx,
-        int& best_dy);
-
-
+// Python align_lvl_block_matching_L2 for one tile (uses precomputed ref rfft).
+// align_dx/dy are the current per-tile flow; returns integer shift (dx,dy) to add.
+void block_match_l2_tile(const cf* ref_rfft, int patch_P,
+                         const Image& moving, int ty, int tx,
+                         int tile_size, int search_radius,
+                         f32 align_dx, f32 align_dy,
+                         int& out_dx, int& out_dy);
 
 } // namespace hhsr

@@ -472,182 +472,151 @@ Image fft_grey_lowpass(
 
 
 // -------------------------------------------------------------------------
-// FFT block matching
+// rfft2 / irfft2 (torch.fft.rfft2 / irfft2, backward norm)
 // -------------------------------------------------------------------------
 
-
-std::vector<f32> fft_cross_correlation(
-        const std::vector<f32>& a,
-        const std::vector<f32>& b,
-        int h,
-        int w)
-{
-    std::vector<cf>A(
-        (size_t)h*w
-    );
-
-    std::vector<cf>B(
-        (size_t)h*w
-    );
-
-
-    for(int i=0;i<h*w;i++)
-    {
-        A[i]=cf(a[i],0);
-        B[i]=cf(b[i],0);
+static void rfft1d_forward(const f32* in, int n, std::vector<cf>& out) {
+    int kmax = n / 2;
+    out.resize((size_t)kmax + 1);
+    for (int k = 0; k <= kmax; ++k) {
+        cf s(0.f, 0.f);
+        for (int j = 0; j < n; ++j) {
+            double ang = -2.0 * kPi * (double)k * (double)j / (double)n;
+            s += cf(in[j], 0.f) * cf((f32)std::cos(ang), (f32)std::sin(ang));
+        }
+        out[(size_t)k] = s;
     }
+}
 
+static void irfft1d_inverse(const std::vector<cf>& in, int n, std::vector<f32>& out) {
+    int nh = n / 2;
+    out.resize((size_t)n);
+    f32 inv = 1.f / (f32)n;
+    for (int j = 0; j < n; ++j) {
+        f32 s = in[0].real();
+        for (int k = 1; k < nh; ++k) {
+            double ang = 2.0 * kPi * (double)k * (double)j / (double)n;
+            s += 2.f * (in[(size_t)k].real() * (f32)std::cos(ang) -
+                        in[(size_t)k].imag() * (f32)std::sin(ang));
+        }
+        if (n % 2 == 0)
+            s += in[(size_t)nh].real() * (f32)std::cos(kPi * (double)j);
+        out[(size_t)j] = s * inv;
+    }
+}
 
-    fft_2d(
-        A,
-        h,
-        w,
-        false
-    );
+std::vector<cf> rfft2_real_patch(const std::vector<f32>& real, int h, int w) {
+    int cw = w / 2 + 1;
+    std::vector<cf> freq((size_t)h * cw);
+    std::vector<f32> row((size_t)w);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) row[(size_t)x] = real[(size_t)y * w + x];
+        std::vector<cf> rf;
+        rfft1d_forward(row.data(), w, rf);
+        for (int k = 0; k < cw; ++k) freq[(size_t)y * cw + k] = rf[(size_t)k];
+    }
+    for (int k = 0; k < cw; ++k) {
+        std::vector<cf> col((size_t)h);
+        for (int y = 0; y < h; ++y) col[(size_t)y] = freq[(size_t)y * cw + k];
+        fft_1d(col, false);
+        for (int y = 0; y < h; ++y) freq[(size_t)y * cw + k] = col[(size_t)y];
+    }
+    return freq;
+}
 
-
-    fft_2d(
-        B,
-        h,
-        w,
-        false
-    );
-
-
-    for(int i=0;i<h*w;i++)
-        A[i]*=std::conj(B[i]);
-
-
-    fft_2d(
-        A,
-        h,
-        w,
-        true
-    );
-
-
-    std::vector<f32> out(
-        (size_t)h*w
-    );
-
-
-    for(int i=0;i<h*w;i++)
-        out[i]=A[i].real();
-
-
+std::vector<f32> irfft2_real_patch(const std::vector<cf>& freq, int freq_h, int freq_w,
+                                   int out_h, int out_w) {
+    int cw = freq_w;
+    std::vector<cf> buf = freq;
+    for (int k = 0; k < cw; ++k) {
+        std::vector<cf> col((size_t)freq_h);
+        for (int y = 0; y < freq_h; ++y) col[(size_t)y] = buf[(size_t)y * cw + k];
+        fft_1d(col, true);
+        for (int y = 0; y < freq_h; ++y) buf[(size_t)y * cw + k] = col[(size_t)y];
+    }
+    std::vector<f32> out((size_t)out_h * out_w);
+    for (int y = 0; y < out_h; ++y) {
+        std::vector<cf> row((size_t)cw);
+        for (int k = 0; k < cw; ++k) row[(size_t)k] = buf[(size_t)y * cw + k];
+        std::vector<f32> row_real;
+        irfft1d_inverse(row, out_w, row_real);
+        for (int x = 0; x < out_w; ++x) out[(size_t)y * out_w + x] = row_real[(size_t)x];
+    }
     return out;
 }
 
+static void fftshift2d(std::vector<f32>& d, int h, int w) {
+    int h2 = h / 2, w2 = w / 2;
+    std::vector<f32> tmp((size_t)h * w);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            tmp[(size_t)((y + h2) % h) * w + (x + w2) % w] = d[(size_t)y * w + x];
+    d.swap(tmp);
+}
 
+static f32 box_sum_sq(const f32* patch, int P, int tile_size, int oy, int ox) {
+    f32 s = 0.f;
+    for (int i = 0; i < tile_size; ++i)
+        for (int j = 0; j < tile_size; ++j) {
+            f32 v = patch[(size_t)(oy + i) * P + (ox + j)];
+            s += v * v;
+        }
+    return s;
+}
 
+// block_matching.py align_lvl_block_matching_L2 (single tile).
+void block_match_l2_tile(const cf* ref_rfft, int patch_P,
+                         const Image& moving, int ty, int tx,
+                         int tile_size, int search_radius,
+                         f32 align_dx, f32 align_dy,
+                         int& out_dx, int& out_dy) {
+    int P = patch_P;
+    int corr_size = 2 * search_radius + 1;
+    int igx = (int)std::lround(align_dx);
+    int igy = (int)std::lround(align_dy);
+    int top = ty * tile_size + igy;
+    int left = tx * tile_size + igx;
 
-void fft_find_best_shift(
-        const Image& ref_tile,
-        const Image& moving,
-        int ox,
-        int oy,
-        int tile_size,
-        int search_radius,
-        int& best_dx,
-        int& best_dy)
-{
-
-    int size =
-        tile_size +
-        2*search_radius;
-
-
-
-    std::vector<f32>A(
-        (size_t)size*size
-    );
-
-    std::vector<f32>B(
-        (size_t)size*size
-    );
-
-
-
-    for(int y=0;y<size;y++)
-    {
-        for(int x=0;x<size;x++)
-        {
-            int iy=oy+y-search_radius;
-            int ix=ox+x-search_radius;
-
-
-            if(iy>=0 &&
-               iy<ref_tile.h &&
-               ix>=0 &&
-               ix<ref_tile.w)
-            {
-                A[y*size+x]=
-                    ref_tile.at(iy,ix);
-            }
-
-
-            int my=oy+y-search_radius;
-            int mx=ox+x-search_radius;
-
-
-            if(my>=0 &&
-               my<moving.h &&
-               mx>=0 &&
-               mx<moving.w)
-            {
-                B[y*size+x]=
-                    moving.at(my,mx);
-            }
+    std::vector<f32> search((size_t)P * P, 0.f);
+    for (int i = 0; i < P; ++i) {
+        for (int j = 0; j < P; ++j) {
+            int yy = top + i - search_radius;
+            int xx = left + j - search_radius;
+            yy = std::clamp(yy, 0, moving.h - 1);
+            xx = std::clamp(xx, 0, moving.w - 1);
+            search[(size_t)i * P + j] = moving.at(yy, xx);
         }
     }
 
+    std::vector<cf> mov_rfft = rfft2_real_patch(search, P, P);
+    int cw = P / 2 + 1;
+    std::vector<cf> prod((size_t)P * cw);
+    for (size_t i = 0; i < prod.size(); ++i)
+        prod[i] = std::conj(ref_rfft[i]) * mov_rfft[i];
 
+    std::vector<f32> corrs = irfft2_real_patch(prod, P, cw, P, P);
+    fftshift2d(corrs, P, P);
 
-    auto corr =
-        fft_cross_correlation(
-            A,
-            B,
-            size,
-            size
-        );
+    int crop = (P - 1 - corr_size) / 2;
+    int c0 = crop + 1;
+    int c1 = crop + corr_size + 1;
 
-
-
-    float best =
-        -std::numeric_limits<float>::infinity();
-
-
-    best_dx=0;
-    best_dy=0;
-
-
-    for(int dy=-search_radius;
-        dy<=search_radius;
-        dy++)
-    {
-        for(int dx=-search_radius;
-            dx<=search_radius;
-            dx++)
-        {
-            int yy=(dy+size)%size;
-            int xx=(dx+size)%size;
-
-
-            float c=
-                corr[yy*size+xx];
-
-
-            if(c>best)
-            {
-                best=c;
-
-                best_dx=dx;
-                best_dy=dy;
+    f32 best = std::numeric_limits<f32>::infinity();
+    out_dx = 0;
+    out_dy = 0;
+    for (int py = 0; py < corr_size; ++py) {
+        for (int px = 0; px < corr_size; ++px) {
+            int cy = c0 + py, cx = c0 + px;
+            f32 l2s = box_sum_sq(search.data(), P, tile_size, py, px);
+            f32 c = corrs[(size_t)cy * P + cx];
+            f32 err = l2s - 2.f * c;
+            if (err < best) {
+                best = err;
+                out_dx = px - corr_size / 2;
+                out_dy = py - corr_size / 2;
             }
         }
     }
 }
-
-
 
 } // namespace hhsr
