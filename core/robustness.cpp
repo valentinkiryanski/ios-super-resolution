@@ -193,7 +193,14 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
             }
 
             f32 s = S[(size_t)py * tnx + px];
-            R.at(y, x) = clampf(s * std::exp(-d_sq / std::max(sigma_sq, 1e-8f)) - cfg.r_t, 0.f, 1.f);
+            // Numba's clamp = min(max(x,0),1) maps NaN -> 0 (fmax(NaN,0)=0).
+            // This is relied on when the warped comp mean is +inf at an
+            // out-of-bounds warp: d_sq becomes NaN and Python yields R=0
+            // ("infinity will imply R = 0"). Using comparison-based clampf here
+            // would instead return NaN and leak into the merge as edge
+            // specks/dots, so replicate the fmin/fmax behaviour exactly.
+            f32 val = s * std::exp(-d_sq / std::max(sigma_sq, 1e-8f)) - cfg.r_t;
+            R.at(y, x) = std::fmin(std::fmax(val, 0.f), 1.f);
         }
     });
 

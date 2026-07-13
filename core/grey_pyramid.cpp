@@ -91,9 +91,14 @@ Image compute_gradients(const Image& grey) {
         for (int x = 0; x < gw; ++x) {
             f32 tl = grey.at(y, x),     tr = grey.at(y, x + 1);
             f32 bl = grey.at(y + 1, x), br = grey.at(y + 1, x + 1);
-            // gx = horizontal diff averaged over rows; gy = vertical diff.
-            grad.at(y, x, 0) = 0.5f * ((tr - tl) + (br - bl));
-            grad.at(y, x, 1) = 0.5f * ((bl - tl) + (br - tr));
+            // kernels.py builds the gradient from two separable [-0.5,0.5] /
+            // [0.5,0.5] convs, giving a net factor of 0.25 (not 0.5): a 0.5
+            // horizontal difference averaged over the two rows, and likewise
+            // for the vertical component. Matching this factor keeps the
+            // structure-tensor eigenvalues (and hence D = 1 - sqrt(l1)/D_tr +
+            // D_th) numerically equal to Python.
+            grad.at(y, x, 0) = 0.25f * ((tr - tl) + (br - bl));
+            grad.at(y, x, 1) = 0.25f * ((bl - tl) + (br - tr));
         }
     }
     return grad;

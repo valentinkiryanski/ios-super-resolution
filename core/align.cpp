@@ -5,7 +5,7 @@
 namespace hhsr {
 
 // Bilinear sample with clamp-to-edge.
-static inline f32 sample_clamp(const Image& img, f32 y, f32 x) {
+[[maybe_unused]] static inline f32 sample_clamp(const Image& img, f32 y, f32 x) {
     y = clampf(y, 0.f, (f32)(img.h - 1));
     x = clampf(x, 0.f, (f32)(img.w - 1));
     int y0 = (int)std::floor(y), x0 = (int)std::floor(x);
@@ -67,8 +67,12 @@ static FlowField block_match_level(const Image& ref, const Image& moving,
                     }
                 }
             }
-            flow.dx(ty, tx) = (f32)bestdx;
-            flow.dy(ty, tx) = (f32)bestdy;
+            // Python (block_matching.py): `alignment += integer_shift`. The
+            // integer search is centred on round(init) but the shift is added
+            // to the *unrounded* init, preserving the sub-pixel part produced
+            // by the previous level's ICA. Do the same here.
+            flow.dx(ty, tx) = gx + (f32)(bestdx - igx);
+            flow.dy(ty, tx) = gy + (f32)(bestdy - igy);
         }
     });
     return flow;
@@ -109,11 +113,26 @@ static void ica_refine(const Image& ref, const Image& grad, const Image& moving,
                     h00 += dx * dx; h01 += dx * dy; h11 += dy * dy;
                 }
             }
-            f32 ixx, ixy, iyy;
-            if (!invert_sym_2x2(h00, h01, h11, ixx, ixy, iyy)) continue;
+            // Python ICA.py: skip the tile if the Hessian is near-singular
+            // (|det| < 1e-10). Leave the block-matching flow untouched.
+            f32 det = h00 * h11 - h01 * h01;
+            if (std::fabs(det) < 1e-10f) continue;
+            f32 inv = 1.f / det;
+            f32 ixx =  inv * h11;
+            f32 ixy = -inv * h01;
+            f32 iyy =  inv * h00;
 
+            // Python warps the moving tile with the *same* per-tile flow at
+            // every pixel, splitting the flow into an integer part via C-style
+            // truncation (int()) and a fractional part via modf(). Border
+            // handling depends on tile size: tile 8 clamps to edge, tiles >= 16
+            // zero-fill out-of-bounds taps (ICA.py kernels).
+            const bool clamp_border = (tile_size == 8);
             f32 fx = flow.dx(ty, tx), fy = flow.dy(ty, tx);
             for (int it = 0; it < n_iter; ++it) {
+                int ifx = (int)fx, ify = (int)fy;      // trunc toward zero
+                f32 frac_x = fx - (f32)ifx;            // modf fractional part
+                f32 frac_y = fy - (f32)ify;
                 f32 b0 = 0, b1 = 0;
                 for (int i = 0; i < tile_size; ++i) {
                     int gy = oy + i;
@@ -122,7 +141,29 @@ static void ica_refine(const Image& ref, const Image& grad, const Image& moving,
                         int gx = ox + j;
                         if (gx >= grad.w) break;
                         f32 dxg = grad.at(gy, gx, 0), dyg = grad.at(gy, gx, 1);
-                        f32 diff = sample_clamp(moving, gy + fy, gx + fx) - ref.at(gy, gx);
+
+                        int fl_x = gx + ifx, fl_y = gy + ify;
+                        f32 m00, m01, m10, m11;
+                        if (clamp_border) {
+                            int cx0 = std::clamp(fl_x, 0, moving.w - 1);
+                            int cy0 = std::clamp(fl_y, 0, moving.h - 1);
+                            int cx1 = std::clamp(fl_x + 1, 0, moving.w - 1);
+                            int cy1 = std::clamp(fl_y + 1, 0, moving.h - 1);
+                            m00 = moving.at(cy0, cx0); m01 = moving.at(cy0, cx1);
+                            m10 = moving.at(cy1, cx0); m11 = moving.at(cy1, cx1);
+                        } else {
+                            auto samp = [&](int yy, int xx) -> f32 {
+                                return (yy >= 0 && yy < moving.h && xx >= 0 && xx < moving.w)
+                                           ? moving.at(yy, xx) : 0.f;
+                            };
+                            m00 = samp(fl_y, fl_x);     m01 = samp(fl_y, fl_x + 1);
+                            m10 = samp(fl_y + 1, fl_x); m11 = samp(fl_y + 1, fl_x + 1);
+                        }
+                        f32 top = m00 + (m01 - m00) * frac_x;
+                        f32 bot = m10 + (m11 - m10) * frac_x;
+                        f32 mov_interp = top + (bot - top) * frac_y;
+
+                        f32 diff = mov_interp - ref.at(gy, gx);
                         b0 += dxg * diff; b1 += dyg * diff;
                     }
                 }
